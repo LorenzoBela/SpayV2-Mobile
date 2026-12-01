@@ -47,6 +47,7 @@ import { ThemeContext } from '../../navigation/navigationTypes';
 import { useResponsiveLayout } from '../../utils/responsive';
 import AdminHeader from '../../components/AdminHeader';
 import AdminErrorBanner from '../../components/AdminErrorBanner';
+import PendingApprovalsCard from '../../components/PendingApprovalsCard';
 import PremiumLoader from '../../components/PremiumLoader';
 import BiometricReAuthModal from '../../components/BiometricReAuthModal';
 import { PremiumAlert } from '../../services/PremiumAlertService';
@@ -859,6 +860,13 @@ export default function AdminClientsScreen() {
             </TouchableOpacity>
           </View>
         </View>
+
+        <PendingApprovalsCard
+          isDarkMode={isDarkMode}
+          onUpdated={() => {
+            void queryClient.invalidateQueries({ queryKey: ['admin-clients'] });
+          }}
+        />
 
         <View style={viewMode === 'grid' ? styles.clientGridContainer : styles.clientsListContainer}>
           {paginatedClients.length > 0 ? (

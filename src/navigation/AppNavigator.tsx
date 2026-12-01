@@ -1046,7 +1046,10 @@ export default function AppNavigator() {
         setVerificationNotes(cached.verificationNotes ?? null);
         setLinkedProfileId(cached.linkedProfileId);
         setActiveRole(cached.role === 'CLIENT' ? 'client' : null);
-        setProfileLoading(false);
+        // Only unlock immediately from cache if admin or verification status was already cached
+        if (cached.role === 'ADMIN' || cached.verificationStatus != null) {
+          setProfileLoading(false);
+        }
         if (cached.role === 'ADMIN') {
           runIdlePrefetch(`admin_dash_${session.user.id}`, () =>
             queryClient.prefetchQuery({
