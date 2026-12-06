@@ -243,7 +243,7 @@ export async function fetchNotifications(limit = 100) {
     console.warn('[notificationService] tRPC fetchNotifications failed, falling back to Supabase:', trpcError);
     const { data, error } = await supabase
       .from('notifications')
-      .select('*')
+      .select('id, title, body, type, category, priority, data, read_at, created_at')
       .eq('user_id', profileId)
       .order('created_at', { ascending: false })
       .limit(limit);

@@ -9,6 +9,9 @@ export type PurchaseRequestStatus =
   | 'COMPLETED'
   | 'CANCELLED';
 
+const PURCHASE_REQUEST_COLUMNS =
+  'id, user_id, product_url, product_title, product_image, selected_variant, quantity, estimated_price, final_price, installment_months, monthly_amortization, status, admin_notes, client_notes, marketplace_sn, approved_at, ordered_at, associated_order_id, created_at, updated_at';
+
 export interface PurchaseRequest {
   id: string;
   userId: string;
@@ -125,7 +128,7 @@ export async function fetchClientPurchaseRequests(userId?: string): Promise<{ su
 
     const { data, error } = await supabase
       .from('purchase_requests')
-      .select('*')
+      .select(PURCHASE_REQUEST_COLUMNS)
       .eq('user_id', targetUserId)
       .order('created_at', { ascending: false });
 
@@ -177,7 +180,7 @@ export async function fetchAdminPurchaseRequests(
     // 2. Resilient Database Query Fallback (avoids PostgREST relationship join crashes)
     let query = supabase
       .from('purchase_requests')
-      .select('*')
+      .select(PURCHASE_REQUEST_COLUMNS)
       .order('created_at', { ascending: false });
 
     if (status && status !== ('ALL' as any)) {
@@ -271,7 +274,7 @@ export async function submitPurchaseRequest(
         client_notes: input.clientNotes?.trim() || null,
         status: 'PENDING',
       })
-      .select()
+      .select(PURCHASE_REQUEST_COLUMNS)
       .single();
 
     if (error) throw error;

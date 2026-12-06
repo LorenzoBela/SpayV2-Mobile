@@ -20,6 +20,23 @@ const BUSY_RETRY_MIN_MS = 150;
 const BUSY_RETRY_JITTER_MS = 250;
 export const BULK_MARK_PAID_CHUNK_SIZE = 25;
 const READ_ONLY_ACTION_PREFIXES = ['fetch-', 'get-', 'preview-', 'export-'];
+const ADMIN_QUERY_PROCEDURES: Record<string, string> = {
+  'fetch-admin-dashboard': 'fetchDashboard',
+  'fetch-admin-payments': 'fetchPayments',
+  'fetch-admin-orders': 'fetchOrders',
+  'fetch-admin-clients': 'fetchClients',
+  'fetch-admin-reports': 'fetchReports',
+  'fetch-admin-expenses': 'fetchExpenses',
+  'fetch-admin-reminders': 'fetchReminders',
+  'fetch-admin-requests': 'fetchRequests',
+  'get-client-analytics': 'getClientAnalytics',
+  'get-shopee-imports': 'getShopeeImports',
+  'get-order-details': 'getOrderDetails',
+  'get-shared-order-details': 'getSharedOrderDetails',
+  'preview-receipt': 'previewReceipt',
+  'preview-bulk-reminders': 'previewBulkReminders',
+  'preview-order-split': 'previewOrderSplit',
+};
 const adminFailureCauses = new WeakMap<object, unknown>();
 
 export class UncertainResultError extends Error {
@@ -248,10 +265,9 @@ export const callAdminApi = async (
   const signal = opts?.signal;
   const restTimeoutMs = opts?.timeoutMs ?? ADMIN_REST_TIMEOUT_MS;
   const isWrite = isWriteAdminAction(action);
+  const callerOperationKey = typeof bodyData?.operationKey === 'string' ? bodyData.operationKey.trim() : '';
   const operationKey: string | undefined = isWrite
-    ? (typeof bodyData?.operationKey === 'string' && bodyData.operationKey.length > 0
-        ? bodyData.operationKey
-        : generateIdempotencyKey())
+    ? (callerOperationKey.length > 0 ? callerOperationKey : generateIdempotencyKey())
     : undefined;
 
   if (signal?.aborted) {
@@ -276,10 +292,36 @@ export const callAdminApi = async (
     }
 
     try {
-      const dispatchMutate = (trpcVanillaClient.admin as any).dispatch.mutate;
-      return Object.keys(trpcOptions).length > 0
-        ? await dispatchMutate(input, trpcOptions)
-        : await dispatchMutate(input);
+      const adminClient = trpcVanillaClient.admin as Record<string, any>;
+      const invokeDispatchMutate = () => {
+        const dispatchMutate = adminClient.dispatch.mutate;
+        return Object.keys(trpcOptions).length > 0
+          ? dispatchMutate(input, trpcOptions)
+          : dispatchMutate(input);
+      };
+
+      const queryProcName = !isWrite ? ADMIN_QUERY_PROCEDURES[action] : undefined;
+      const queryProc = queryProcName ? adminClient?.[queryProcName] : undefined;
+      if (typeof queryProc?.query === 'function') {
+        const queryInput =
+          bodyData && typeof bodyData === 'object' && Object.keys(bodyData).length > 0
+            ? bodyData
+            : undefined;
+        try {
+          return Object.keys(trpcOptions).length > 0
+            ? await queryProc.query(queryInput, trpcOptions)
+            : queryInput !== undefined
+              ? await queryProc.query(queryInput)
+              : await queryProc.query();
+        } catch (queryError: any) {
+          if (queryError?.data?.code === 'NOT_FOUND') {
+            return await invokeDispatchMutate();
+          }
+          throw queryError;
+        }
+      }
+
+      return await invokeDispatchMutate();
     } catch (trpcError: any) {
       if (isWrite && isTimeoutError(trpcError, signal)) {
         trackAdminWriteFailed(action, 'timeout');
@@ -437,7 +479,6 @@ export async function bulkMarkPaidInChunks(
 ): Promise<BulkMarkPaidResult> {
   const chunkSize = Math.max(1, opts?.chunkSize ?? BULK_MARK_PAID_CHUNK_SIZE);
   const timeoutMs = opts?.timeoutMs ?? 25000;
-  const operationKey = opts?.operationKey ?? generateIdempotencyKey();
 
   const chunks: string[][] = [];
   for (let i = 0; i < ids.length; i += chunkSize) {
@@ -452,6 +493,7 @@ export async function bulkMarkPaidInChunks(
 
   for (let i = 0; i < chunks.length; i += 1) {
     const chunk = chunks[i];
+    const chunkOperationKey = i === 0 && opts?.operationKey ? opts.operationKey : generateIdempotencyKey();
     opts?.onProgress?.({
       completedChunks: i,
       currentChunk: i + 1,
@@ -464,7 +506,7 @@ export async function bulkMarkPaidInChunks(
     try {
       res = await callAdminApi(
         'bulk-mark-paid',
-        { ids: chunk, operationKey, chunkIndex: i, totalChunks: chunks.length },
+        { ids: chunk, operationKey: chunkOperationKey, chunkIndex: i, totalChunks: chunks.length },
         { timeoutMs },
       );
     } catch (err: any) {

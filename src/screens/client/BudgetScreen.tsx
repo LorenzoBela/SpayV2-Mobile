@@ -332,7 +332,7 @@ export default function BudgetScreen() {
       // 3. Fetch Category Targets
       const { data: dbCategories } = await supabase
         .from('user_budget_categories')
-        .select('*')
+        .select('id, category, monthly_limit, alert_threshold, color')
         .eq('user_id', profileId);
 
       if (dbCategories) {
@@ -350,7 +350,7 @@ export default function BudgetScreen() {
       // 4. Fetch Savings Goals
       const { data: dbGoals } = await supabase
         .from('user_budget_goals')
-        .select('*')
+        .select('id, goal_type, target_amount, current_amount, target_date, category, status')
         .eq('user_id', profileId)
         .order('created_at', { ascending: true });
 
@@ -500,7 +500,7 @@ export default function BudgetScreen() {
         current_spent: 0,
         alert_threshold: threshold,
         color: selectedColor,
-      }).select();
+      }).select('id');
 
       if (error) throw error;
       PremiumAlert.alert('Success', `Category "${categoryName}" added.`);
