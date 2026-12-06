@@ -37,12 +37,12 @@ export default function WeatherWidget() {
   const [showModal, setShowModal] = useState(false);
   const [weatherTab, setWeatherTab] = useState<WeatherTab>('now');
 
-  const fetchWeather = async (force: boolean = false) => {
+  const fetchWeather = async (force: boolean = false, promptPermission: boolean = false) => {
     if (weatherLoading) return;
     setWeatherLoading(true);
 
     try {
-      const data = await fetchFreshWeather(force);
+      const data = await fetchFreshWeather(force, { promptPermission });
       setWeather(data);
     } catch (err) {
       console.error('Failed to fetch mobile weather details:', err);
@@ -79,7 +79,10 @@ export default function WeatherWidget() {
             borderColor: t.border,
           },
         ]}
-        onPress={() => setShowModal(true)}
+        onPress={() => {
+          setShowModal(true);
+          void fetchWeather(false, true);
+        }}
         activeOpacity={0.7}
         accessibilityRole="button"
         accessibilityLabel="Open weather details dropdown popup"
@@ -133,7 +136,7 @@ export default function WeatherWidget() {
               </View>
               <View style={{ flexDirection: 'row', gap: 8 }}>
                 <TouchableOpacity
-                  onPress={() => fetchWeather(true)}
+                  onPress={() => fetchWeather(true, true)}
                   style={[styles.modalActionBtn, { borderColor: t.cardBorder }]}
                   disabled={weatherLoading}
                   accessibilityRole="button"

@@ -948,9 +948,9 @@ export const DynamicIslandProvider: React.FC<{
     };
   }, [sessionExists]);
 
-  // Weather update listener to keep greeting badge fresh
+  // Weather update listener to keep greeting badge fresh without bypassing 30m cache on launch
   useEffect(() => {
-    void fetchFreshWeather(true).catch(() => {});
+    void fetchFreshWeather(false).catch(() => {});
 
     const unsubscribe = subscribeToWeatherUpdates((snapshot: WeatherSnapshot) => {
       const weatherBadge =

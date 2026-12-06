@@ -290,8 +290,58 @@ export function getLiveWeatherSnapshot(): WeatherSnapshot {
   return defaultSnapshot;
 }
 
-export async function fetchFreshWeather(force: boolean = false): Promise<WeatherInfo | null> {
+export interface FetchWeatherOptions {
+  /** Only prompt the OS location permission dialog on explicit user widget interaction. */
+  promptPermission?: boolean;
+}
+
+async function checkForegroundLocationPermission(): Promise<string | undefined> {
+  if (typeof Location.getForegroundPermissionsAsync !== 'function') return undefined;
+  const res = await Promise.race([
+    Location.getForegroundPermissionsAsync(),
+    new Promise<any>((resolve) => setTimeout(() => resolve({ status: 'denied' }), 3000)),
+  ]);
+  return res?.status;
+}
+
+async function promptForegroundLocationPermission(): Promise<string | undefined> {
+  if (typeof Location.requestForegroundPermissionsAsync !== 'function') return undefined;
+  const res = await Promise.race([
+    Location.requestForegroundPermissionsAsync(),
+    new Promise<any>((resolve) => setTimeout(() => resolve({ status: 'denied' }), 3000)),
+  ]);
+  return res?.status;
+}
+
+function publishCachedWeather(weatherData: WeatherInfo, timestamp: number): WeatherInfo {
+  weatherData.lastUpdated = new Date(timestamp).toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+  memoryWeatherCache = {
+    temp: weatherData.temp,
+    tempStr: `${weatherData.temp}°C`,
+    rainChance: weatherData.rainChance,
+    rainStr: weatherData.rainChance !== undefined ? `🌧️ ${weatherData.rainChance}%` : undefined,
+    code: weatherData.code,
+    label: weatherData.label,
+    locationName: weatherData.locationName,
+    isFresh: true,
+    lastUpdated: weatherData.lastUpdated,
+  };
+  notifySubscribers(memoryWeatherCache);
+  return weatherData;
+}
+
+export async function fetchFreshWeather(
+  force: boolean = false,
+  options?: FetchWeatherOptions
+): Promise<WeatherInfo | null> {
   try {
+    const promptPermission = options?.promptPermission === true;
+    let knownPermissionStatus: string | undefined;
+
     if (!force) {
       const cachedPayloadRaw =
         storage.getString(CACHE_KEY_PAYLOAD) || storage.getString(CACHE_KEY_LEGACY);
@@ -312,30 +362,18 @@ export async function fetchFreshWeather(force: boolean = false): Promise<Weather
             Array.isArray(weatherData.hourlyRain) &&
             Date.now() - timestamp < WEATHER_CACHE_TTL_MS
           ) {
-            const date = new Date(timestamp);
-            weatherData.lastUpdated = date.toLocaleTimeString([], {
-              hour: 'numeric',
-              minute: '2-digit',
-              hour12: true,
-            });
-
-            memoryWeatherCache = {
-              temp: weatherData.temp,
-              tempStr: `${weatherData.temp}°C`,
-              rainChance: weatherData.rainChance,
-              rainStr:
-                weatherData.rainChance !== undefined
-                  ? `🌧️ ${weatherData.rainChance}%`
-                  : undefined,
-              code: weatherData.code,
-              label: weatherData.label,
-              locationName: weatherData.locationName,
-              isFresh: true,
-              lastUpdated: weatherData.lastUpdated,
-            };
-
-            notifySubscribers(memoryWeatherCache!);
-            return weatherData;
+            if (!promptPermission) {
+              return publishCachedWeather(weatherData, timestamp);
+            }
+            const existingStatus = await checkForegroundLocationPermission();
+            if (existingStatus === 'granted') {
+              return publishCachedWeather(weatherData, timestamp);
+            }
+            const promptedStatus = await promptForegroundLocationPermission();
+            if (promptedStatus !== 'granted') {
+              return publishCachedWeather(weatherData, timestamp);
+            }
+            knownPermissionStatus = promptedStatus;
           }
         } catch (_) {
           // ignore cache error and fetch fresh
@@ -363,25 +401,25 @@ export async function fetchFreshWeather(force: boolean = false): Promise<Weather
     } catch (_) {}
 
     try {
-      const permissionResult = await Promise.race([
-        Location.requestForegroundPermissionsAsync(),
-        new Promise<any>((resolve) => setTimeout(() => resolve({ status: 'denied' }), 3000)),
-      ]);
-      const status = permissionResult?.status;
+      if (knownPermissionStatus === undefined) {
+        knownPermissionStatus = await checkForegroundLocationPermission();
+        if (knownPermissionStatus !== 'granted' && promptPermission) {
+          knownPermissionStatus = await promptForegroundLocationPermission();
+        }
+      }
 
-      if (status === 'granted') {
-        const positionPromise = Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
-        const timeoutPromise = new Promise<Location.LocationObject | null>((resolve) =>
-          setTimeout(() => resolve(null), 3000)
-        );
+      if (knownPermissionStatus === 'granted') {
+        let position: Location.LocationObject | null = await Promise.race([
+          Location.getLastKnownPositionAsync(),
+          new Promise<Location.LocationObject | null>((resolve) => setTimeout(() => resolve(null), 3000)),
+        ]);
 
-        let position = await Promise.race([positionPromise, timeoutPromise]);
         if (!position) {
           position = await Promise.race([
-            Location.getLastKnownPositionAsync(),
-            new Promise<any>((resolve) => setTimeout(() => resolve(null), 3000)),
+            Location.getCurrentPositionAsync({
+              accuracy: Location.Accuracy.Balanced,
+            }),
+            new Promise<Location.LocationObject | null>((resolve) => setTimeout(() => resolve(null), 3000)),
           ]);
         }
 
