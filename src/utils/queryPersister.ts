@@ -1,11 +1,73 @@
 import { createMMKV } from 'react-native-mmkv';
 import * as SecureStore from 'expo-secure-store';
+import * as Application from 'expo-application';
+import Constants from 'expo-constants';
 import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persister';
+import type { Query } from '@tanstack/react-query';
 import { withDeadline } from './networkResilience';
 
 const SECURE_KEY_ALIAS = 'spay_mmkv_encryption_key';
 const FALLBACK_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const RESTORE_DEADLINE_MS = 1500;
+export const MAX_PERSISTED_CACHE_BYTES = 512 * 1024;
+const utf8Bytes = (s: string) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(s).length : s.length);
+
+/** App-version buster so schema/UI changes invalidate stale persisted React Query blobs. */
+export function getQueryCacheBuster(): string {
+  const configVersion =
+    typeof Constants?.expoConfig?.version === 'string' ? Constants.expoConfig.version.trim() : '';
+  if (configVersion) return configVersion;
+  const nativeVersion =
+    typeof Application?.nativeApplicationVersion === 'string'
+      ? Application.nativeApplicationVersion.trim()
+      : '';
+  return nativeVersion || '1.0.0';
+}
+
+function isFirstPageInput(input: unknown): boolean {
+  if (!input || typeof input !== 'object') return true;
+  const record = input as { page?: unknown; cursor?: unknown };
+  const pageOk = record.page === undefined || record.page === 1;
+  const cursorOk = record.cursor === undefined || record.cursor === null;
+  return pageOk && cursorOk;
+}
+
+/**
+ * Persists only startup-critical successful queries (dashboard, profile, orders page 1)
+ * to keep MMKV hydration fast on the JS thread.
+ */
+export function shouldDehydrateQuery(query: Pick<Query, 'queryKey' | 'state'>): boolean {
+  if (query.state?.status !== 'success') return false;
+  const key = query.queryKey;
+  if (!Array.isArray(key) || key.length === 0) return false;
+  const head = key[0];
+
+  if (head === 'admin-dashboard' || head === 'profile' || head === 'user-profile') {
+    return true;
+  }
+
+  if (head === 'admin-orders') {
+    const page = key[2];
+    const searchQuery = key[3];
+    return page === 1 && !searchQuery;
+  }
+
+  if (head === 'orders') {
+    if (key.length === 1) return true;
+    if (typeof key[1] === 'number') return key[1] === 1;
+    return isFirstPageInput(key[1]);
+  }
+
+  if (Array.isArray(head) && head.length > 0) {
+    if (head[0] === 'dashboard' || head[0] === 'profile') return true;
+    if (head[0] === 'orders') {
+      const meta = key[1] as { input?: unknown } | undefined;
+      return isFirstPageInput(meta?.input);
+    }
+  }
+
+  return false;
+}
 
 let cachedEncryptionKey: string | null = null;
 
@@ -118,12 +180,26 @@ export const storage = new Proxy({} as any, {
   },
 });
 
+function removeStorageKey(key: string): void {
+  if (typeof storage.remove === 'function') {
+    storage.remove(key);
+  } else {
+    storage.delete?.(key);
+  }
+}
+
 const basePersister = createAsyncStoragePersister({
   storage: {
     getItem: (key) => {
       try {
         const value = storage.getString(key);
-        return value === undefined ? null : value;
+        if (value === undefined) return null;
+        if (utf8Bytes(value) > MAX_PERSISTED_CACHE_BYTES) {
+          console.warn('[queryPersister] Oversized cache blob discarded on restore');
+          removeStorageKey(key);
+          return null;
+        }
+        return value;
       } catch (error) {
         console.error('[queryPersister] Decryption or read failure in MMKV. Clearing cache to recover:', error);
         try {
@@ -135,6 +211,13 @@ const basePersister = createAsyncStoragePersister({
       }
     },
     setItem: (key, value) => {
+      if (utf8Bytes(value) > MAX_PERSISTED_CACHE_BYTES) {
+        console.warn('[queryPersister] Persisted query blob exceeded size cap; skipping write');
+        try {
+          removeStorageKey(key);
+        } catch {}
+        return;
+      }
       try {
         storage.set(key, value);
       } catch (error) {
@@ -149,11 +232,7 @@ const basePersister = createAsyncStoragePersister({
     },
     removeItem: (key) => {
       try {
-        if (typeof storage.remove === 'function') {
-          storage.remove(key);
-        } else {
-          storage.delete?.(key);
-        }
+        removeStorageKey(key);
       } catch (error) {
         console.error('[queryPersister] Decryption or remove failure in MMKV. Clearing cache to recover:', error);
         try {

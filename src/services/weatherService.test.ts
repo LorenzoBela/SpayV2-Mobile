@@ -27,6 +27,7 @@ vi.mock('../utils/queryPersister', () => {
 });
 
 vi.mock('expo-location', () => ({
+  getForegroundPermissionsAsync: vi.fn(async () => ({ status: 'granted' })),
   requestForegroundPermissionsAsync: vi.fn(async () => ({ status: 'granted' })),
   getCurrentPositionAsync: vi.fn(async () => ({
     coords: { latitude: 14.5995, longitude: 120.9842 },
@@ -52,6 +53,7 @@ import {
   WeatherInfo,
 } from './weatherService';
 import { storage } from '../utils/queryPersister';
+import * as Location from 'expo-location';
 
 describe('weatherService', () => {
   beforeEach(() => {
@@ -209,5 +211,152 @@ describe('weatherService', () => {
     expect(d.getFullYear()).toBe(2026);
     expect(d.getMonth()).toBe(7); // 0-indexed month (August = 7)
     expect(d.getDate()).toBe(21);
+  });
+
+  it('never prompts for location permission on launch when permission is denied', async () => {
+    vi.mocked(Location.getForegroundPermissionsAsync).mockResolvedValueOnce({ status: 'denied' } as any);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        latitude: 14.5995,
+        longitude: 120.9842,
+        cityName: 'Manila',
+        countryCode: 'PH',
+        current: { temperature_2m: 30, apparent_temperature: 33, relative_humidity_2m: 70, weather_code: 0, wind_speed_10m: 10 },
+        hourly: { time: [], precipitation_probability: [] },
+        daily: { time: [] },
+      }),
+    } as any);
+
+    await fetchFreshWeather(true);
+
+    expect(Location.getForegroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(Location.requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(Location.getLastKnownPositionAsync).not.toHaveBeenCalled();
+    expect(Location.getCurrentPositionAsync).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+
+  it('prompts for location permission only when promptPermission is explicitly true', async () => {
+    vi.mocked(Location.getForegroundPermissionsAsync).mockResolvedValueOnce({ status: 'denied' } as any);
+    vi.mocked(Location.requestForegroundPermissionsAsync).mockResolvedValueOnce({ status: 'granted' } as any);
+    vi.mocked(Location.getLastKnownPositionAsync).mockResolvedValueOnce({
+      coords: { latitude: 14.65, longitude: 121.05 },
+    } as any);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        current: { temperature_2m: 29, apparent_temperature: 31, relative_humidity_2m: 75, weather_code: 1, wind_speed_10m: 8 },
+        hourly: { time: [], precipitation_probability: [] },
+        daily: { time: [] },
+      }),
+    } as any);
+
+    await fetchFreshWeather(true, { promptPermission: true });
+
+    expect(Location.requestForegroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(Location.getLastKnownPositionAsync).toHaveBeenCalledTimes(1);
+    expect(Location.getCurrentPositionAsync).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+
+  it('calls getLastKnownPositionAsync before getCurrentPositionAsync and falls back only when null', async () => {
+    const callOrder: string[] = [];
+    vi.mocked(Location.getForegroundPermissionsAsync).mockResolvedValueOnce({ status: 'granted' } as any);
+    vi.mocked(Location.getLastKnownPositionAsync).mockImplementationOnce(async () => {
+      callOrder.push('lastKnown');
+      return null;
+    });
+    vi.mocked(Location.getCurrentPositionAsync).mockImplementationOnce(async () => {
+      callOrder.push('current');
+      return { coords: { latitude: 14.5995, longitude: 120.9842 } } as any;
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        current: { temperature_2m: 30, apparent_temperature: 32, relative_humidity_2m: 70, weather_code: 0, wind_speed_10m: 12 },
+        hourly: { time: [], precipitation_probability: [] },
+        daily: { time: [] },
+      }),
+    } as any);
+
+    await fetchFreshWeather(true);
+
+    expect(callOrder).toEqual(['lastKnown', 'current']);
+    fetchSpy.mockRestore();
+  });
+
+  it('keeps 30-minute weather cache TTL within 30-60 min and skips network while fresh', async () => {
+    expect(WEATHER_CACHE_TTL_MS).toBeGreaterThanOrEqual(30 * 60 * 1000);
+    expect(WEATHER_CACHE_TTL_MS).toBeLessThanOrEqual(60 * 60 * 1000);
+
+    const sampleWeather: WeatherInfo = {
+      temp: 30,
+      feelsLike: 32,
+      humidity: 70,
+      windSpeed: 10,
+      code: 0,
+      label: 'Clear Sky',
+      locationName: 'Manila, PH',
+      dailyForecast: [{ day: 'Today', dateLabel: 'Dec 6', code: 0, tempMax: 32, tempMin: 25, precipSum: 0, rainChanceMax: 10, windMax: 10 }],
+      hourlyRain: [{ hour: '1 PM', prob: 10, code: 0, temp: 30 }],
+      stormAlert: null,
+      rainChance: 10,
+    };
+    storage.set(
+      CACHE_KEY_PAYLOAD,
+      JSON.stringify({ timestamp: Date.now() - 10 * 60 * 1000, weather: sampleWeather })
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const result = await fetchFreshWeather(false);
+    expect(result?.temp).toBe(30);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(Location.getForegroundPermissionsAsync).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
+
+  it('upgrades cached launch weather when widget tap prompts and user grants location permission', async () => {
+    const sampleWeather: WeatherInfo = {
+      temp: 30,
+      feelsLike: 32,
+      humidity: 70,
+      windSpeed: 10,
+      code: 0,
+      label: 'Clear Sky',
+      locationName: 'Manila, PH',
+      dailyForecast: [{ day: 'Today', dateLabel: 'Dec 6', code: 0, tempMax: 32, tempMin: 25, precipSum: 0, rainChanceMax: 10, windMax: 10 }],
+      hourlyRain: [{ hour: '1 PM', prob: 10, code: 0, temp: 30 }],
+      stormAlert: null,
+      rainChance: 10,
+    };
+    storage.set(
+      CACHE_KEY_PAYLOAD,
+      JSON.stringify({ timestamp: Date.now() - 5 * 60 * 1000, weather: sampleWeather })
+    );
+
+    vi.mocked(Location.getForegroundPermissionsAsync).mockResolvedValueOnce({ status: 'undetermined' } as any);
+    vi.mocked(Location.requestForegroundPermissionsAsync).mockResolvedValueOnce({ status: 'granted' } as any);
+    vi.mocked(Location.getLastKnownPositionAsync).mockResolvedValueOnce({
+      coords: { latitude: 14.676, longitude: 121.0437 },
+    } as any);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        current: { temperature_2m: 28, apparent_temperature: 30, relative_humidity_2m: 75, weather_code: 1, wind_speed_10m: 9 },
+        hourly: { time: [], precipitation_probability: [] },
+        daily: { time: [] },
+      }),
+    } as any);
+
+    const result = await fetchFreshWeather(false, { promptPermission: true });
+
+    expect(Location.requestForegroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(Location.getLastKnownPositionAsync).toHaveBeenCalledTimes(1);
+    expect(result?.temp).toBe(28);
+    fetchSpy.mockRestore();
   });
 });

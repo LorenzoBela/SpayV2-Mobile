@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -9,7 +9,7 @@ import superjson from 'superjson';
 import { getCachedUserProfile } from './src/utils/authProfile';
 import { initNetworkMonitor } from './src/utils/networkResilience';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
-import { clientPersister } from './src/utils/queryPersister';
+import { clientPersister, getQueryCacheBuster, shouldDehydrateQuery } from './src/utils/queryPersister';
 import { ProgressProvider } from './src/context/ProgressContext';
 import { ImpersonationProvider } from './src/context/ImpersonationContext';
 import { PostHogProvider } from 'posthog-react-native';
@@ -23,16 +23,37 @@ import RootErrorBoundary from './src/components/RootErrorBoundary';
 import PrivacyCurtain from './src/components/PrivacyCurtain';
 import { useNetworkReconciliation } from './src/hooks/useNetworkReconciliation';
 import * as SplashScreen from 'expo-splash-screen';
+import * as Font from 'expo-font';
 import { enableFreeze } from 'react-native-screens';
 import AnimatedSplashScreen from './src/components/AnimatedSplashScreen';
 
 // Freeze off-screen tabs/routes to pause background re-renders while preserving state.
 try { enableFreeze(true); } catch {}
-// Keep the native splash screen visible until the custom animated splash mounts
+// Keep the native splash screen visible until the first frame is ready
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
-// Import Google Fonts loaders (essential 3 font weights: Regular 400, SemiBold 600, Bold 700)
-import { useFonts } from 'expo-font';
+const OUTFIT_400 = require('@expo-google-fonts/outfit/400Regular/Outfit_400Regular.ttf');
+const OUTFIT_600 = require('@expo-google-fonts/outfit/600SemiBold/Outfit_600SemiBold.ttf');
+const OUTFIT_700 = require('@expo-google-fonts/outfit/700Bold/Outfit_700Bold.ttf');
+const JAKARTA_400 = require('@expo-google-fonts/plus-jakarta-sans/400Regular/PlusJakartaSans_400Regular.ttf');
+const JAKARTA_600 = require('@expo-google-fonts/plus-jakarta-sans/600SemiBold/PlusJakartaSans_600SemiBold.ttf');
+const JAKARTA_700 = require('@expo-google-fonts/plus-jakarta-sans/700Bold/PlusJakartaSans_700Bold.ttf');
+
+// Fallback aliases for OTA updates running on native binaries without XML font aliases
+const FONT_ASSETS = {
+  'Outfit-Light': OUTFIT_400,
+  'Outfit-Regular': OUTFIT_400,
+  'Outfit-Medium': OUTFIT_600,
+  'Outfit-SemiBold': OUTFIT_600,
+  'Outfit-Bold': OUTFIT_700,
+  'Outfit-ExtraBold': OUTFIT_700,
+  'Jakarta-Light': JAKARTA_400,
+  'Jakarta-Regular': JAKARTA_400,
+  'Jakarta-Medium': JAKARTA_600,
+  'Jakarta-SemiBold': JAKARTA_600,
+  'Jakarta-Bold': JAKARTA_700,
+  'Jakarta-ExtraBold': JAKARTA_700,
+};
 
 import { queryClient } from './src/utils/queryClient';
 export { queryClient };
@@ -77,9 +98,10 @@ function AppContent() {
             client={queryClient}
             persistOptions={{
               persister: clientPersister,
+              buster: getQueryCacheBuster(),
               maxAge: 1000 * 60 * 60 * 24, // Match 24 hours cache retention
               dehydrateOptions: {
-                shouldDehydrateQuery: (query) => query.state.status === 'success',
+                shouldDehydrateQuery,
               },
             }}
           >
@@ -110,47 +132,28 @@ export default function App() {
     return Boolean(cached?.linkedProfileId && ['ADMIN', 'CLIENT'].includes(cached?.role));
   });
   const [isSplashAnimationComplete, setIsSplashAnimationComplete] = useState(hasCachedStartup);
+  const splashHiddenRef = useRef(false);
 
-  const [fontsLoaded, fontError] = useFonts({
-    'Outfit-Light': require('@expo-google-fonts/outfit/400Regular/Outfit_400Regular.ttf'),
-    'Outfit-Regular': require('@expo-google-fonts/outfit/400Regular/Outfit_400Regular.ttf'),
-    'Outfit-Medium': require('@expo-google-fonts/outfit/600SemiBold/Outfit_600SemiBold.ttf'),
-    'Outfit-SemiBold': require('@expo-google-fonts/outfit/600SemiBold/Outfit_600SemiBold.ttf'),
-    'Outfit-Bold': require('@expo-google-fonts/outfit/700Bold/Outfit_700Bold.ttf'),
-    'Outfit-ExtraBold': require('@expo-google-fonts/outfit/700Bold/Outfit_700Bold.ttf'),
-    'Jakarta-Light': require('@expo-google-fonts/plus-jakarta-sans/400Regular/PlusJakartaSans_400Regular.ttf'),
-    'Jakarta-Regular': require('@expo-google-fonts/plus-jakarta-sans/400Regular/PlusJakartaSans_400Regular.ttf'),
-    'Jakarta-Medium': require('@expo-google-fonts/plus-jakarta-sans/600SemiBold/PlusJakartaSans_600SemiBold.ttf'),
-    'Jakarta-SemiBold': require('@expo-google-fonts/plus-jakarta-sans/600SemiBold/PlusJakartaSans_600SemiBold.ttf'),
-    'Jakarta-Bold': require('@expo-google-fonts/plus-jakarta-sans/700Bold/PlusJakartaSans_700Bold.ttf'),
-    'Jakarta-ExtraBold': require('@expo-google-fonts/plus-jakarta-sans/700Bold/PlusJakartaSans_700Bold.ttf'),
-  });
-
-  // Start network monitoring immediately on boot without waiting for fonts or splash animation.
+  // Start network monitoring and non-blocking OTA font fallback without gating first paint.
   useEffect(() => initNetworkMonitor(), []);
-
-  const fontsReady = fontsLoaded || Boolean(fontError);
-
   useEffect(() => {
-    if (fontsReady && hasCachedStartup) {
-      SplashScreen.hideAsync().catch(() => {});
-    }
-  }, [fontsReady, hasCachedStartup]);
+    try {
+      if (Font.isLoaded('Jakarta-Bold')) return;
+    } catch {}
+    Font.loadAsync(FONT_ASSETS).catch(() => {});
+  }, []);
 
-  // Safety net so native/animated splash can never wedge startup if an animation callback drops.
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      SplashScreen.hideAsync().catch(() => {});
-      setIsSplashAnimationComplete(true);
-    }, 1600);
-    return () => clearTimeout(timer);
+  const handleRootLayout = useCallback(() => {
+    if (splashHiddenRef.current) return;
+    splashHiddenRef.current = true;
+    SplashScreen.hideAsync().catch(() => {});
   }, []);
 
   return (
     <RootErrorBoundary>
-      <View style={{ flex: 1 }}>
+      <View style={{ flex: 1 }} onLayout={handleRootLayout}>
         <AppContent />
-        {fontsReady && !isSplashAnimationComplete && (
+        {!isSplashAnimationComplete && (
           <View style={StyleSheet.absoluteFill}>
             <AnimatedSplashScreen
               onAnimationComplete={() => setIsSplashAnimationComplete(true)}
