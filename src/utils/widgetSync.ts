@@ -73,22 +73,24 @@ export async function syncWidgetData(force: boolean = false) {
       baselineLimit: globalLimit,
     };
 
-    // Attempt to compute data directly from local TanStack Query cache first
+    // Read local TanStack Query cache via tuple keys without JSON.stringify allocations
     let cachedOrdersData: any = null;
     let cachedPaymentsData: any = null;
     try {
       const allQueries = queryClient.getQueryCache().getAll();
       for (const query of allQueries) {
-        const keyStr = JSON.stringify(query.queryKey);
-        if (keyStr.includes('dashboard') && keyStr.includes('summary')) {
+        const key = query.queryKey;
+        if (!Array.isArray(key) || key.length === 0) continue;
+        const head = key[0];
+        const group = Array.isArray(head) ? head[0] : head;
+        const proc = Array.isArray(head) ? head[1] : key[1];
+        if (group === 'dashboard' && proc === 'summary') {
           const summary = query.state.data as any;
           cachedOrdersData = summary?.orders;
           cachedPaymentsData = summary?.payments;
-        }
-        if (keyStr.includes('orders') && keyStr.includes('list')) {
+        } else if (group === 'orders' && proc === 'list') {
           cachedOrdersData = query.state.data;
-        }
-        if (keyStr.includes('payments') && keyStr.includes('listClient')) {
+        } else if (group === 'payments' && proc === 'listClient') {
           cachedPaymentsData = query.state.data;
         }
       }
@@ -362,7 +364,7 @@ export async function syncWidgetData(force: boolean = false) {
       const { data: dbNotifications } = await supabase
         .from('notifications')
         .select('title, body, created_at, read_at')
-        .eq('user_id', profileId)
+        .eq('user_id', effectiveProfileId)
         .order('created_at', { ascending: false })
         .limit(30);
 

@@ -108,11 +108,14 @@ const supabaseUrl =
 const supabaseAnonKey =
   process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ||
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRyenFzcHR4ZXFzZ25reXRoZW52Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI1MzIzMDAsImV4cCI6MjA4ODEwODMwMH0.0R1EN2z5RBT_2iWUFYZpLs8oauvM_arf_CNzxj0aSts'
+const supabaseHostLabel = supabaseUrl.replace(/^https?:\/\//, '').split('.')[0] || 'spay'
+export const SUPABASE_AUTH_STORAGE_KEY = `sb-${supabaseHostLabel}-auth-token`
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   global: { headers: SPLIT_READER_HEADERS },
   auth: {
     storage: expoSecureStorage,
+    storageKey: SUPABASE_AUTH_STORAGE_KEY,
     autoRefreshToken: true,
     persistSession: true,
     detectSessionInUrl: false, // Disables web-focused URL listeners
