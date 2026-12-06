@@ -79,7 +79,14 @@ import { getBillingMonthKey, formatBillingMonthKey, parseUtcDate, getUtc8DatePar
 import SPayLaterGuideModal from '../../components/SPayLaterGuideModal';
 import AdminErrorBanner from '../../components/AdminErrorBanner';
 import PremiumLoader from '../../components/PremiumLoader';
-import { fetchAdminActionOrThrow, callAdminApi, ADMIN_QUERY_OPTIONS } from '../../services/adminService';
+import {
+  fetchAdminActionOrThrow,
+  callAdminApi,
+  bulkMarkPaidInChunks,
+  runOptimisticMarkPaidAction,
+  BULK_MARK_PAID_CHUNK_SIZE,
+  ADMIN_QUERY_OPTIONS,
+} from '../../services/adminService';
 import { getClientAvatarUrl } from '../../utils/authProfile';
 import { useRealtimeSync } from '../../hooks/useRealtimeSync';
 import { useQuery, useQueryClient, keepPreviousData } from '@tanstack/react-query';
@@ -672,6 +679,7 @@ export default function AdminPaymentsScreen() {
   const [isRejectOpen, setIsRejectOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ current: number; total: number } | null>(null);
   const bulkProgressAnim = useRef(new Animated.Value(-160)).current;
 
   useEffect(() => {
@@ -1410,6 +1418,55 @@ export default function AdminPaymentsScreen() {
     }
   }, [bulkMode, handleSelectToggle]);
 
+  const executeBulkClear = async (idsToClear: string[]) => {
+    if (idsToClear.length === 0) return;
+    setActionLoading(true);
+    setBulkProgress({
+      current: 1,
+      total: Math.max(1, Math.ceil(idsToClear.length / BULK_MARK_PAID_CHUNK_SIZE)),
+    });
+    try {
+      const result = await bulkMarkPaidInChunks(idsToClear, {
+        onProgress: ({ currentChunk, totalChunks }) => {
+          setBulkProgress({ current: currentChunk, total: totalChunks });
+        },
+      });
+      queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
+
+      if (result.success) {
+        setSelectedIds([]);
+        setBulkMode(false);
+        if (result.paid.length === 0 && result.skipped.length > 0) {
+          PremiumAlert.alert('Already Cleared', 'Selected payments were already marked as paid.');
+        } else {
+          const skippedSuffix = result.skipped.length > 0 ? ` (${result.skipped.length} already paid)` : '';
+          PremiumAlert.alert(
+            'Success',
+            `Successfully cleared ${result.paid.length} ${result.paid.length === 1 ? 'payment' : 'payments'}${skippedSuffix}.`,
+          );
+        }
+        return;
+      }
+
+      setSelectedIds(result.remainingIds);
+      const paidCount = result.paid.length;
+      const failedCount = result.remainingIds.length;
+      const title = result.timedOut ? 'Syncing Status' : 'Bulk Mark Paid Incomplete';
+      const detail = result.timedOut
+        ? `${paidCount} paid, ${failedCount} unconfirmed after timeout. Refreshing list to verify.`
+        : `${paidCount} paid, ${failedCount} failed${result.error ? `: ${result.error}` : '.'}`;
+      PremiumAlert.alert(title, detail, [
+        { text: 'Close', style: 'cancel' },
+        ...(failedCount > 0
+          ? [{ text: 'Retry Remaining', onPress: () => { void executeBulkClear(result.remainingIds); } }]
+          : []),
+      ]);
+    } finally {
+      setActionLoading(false);
+      setBulkProgress(null);
+    }
+  };
+
   const handleBulkClear = async () => {
     if (selectedIds.length === 0) return;
 
@@ -1421,37 +1478,7 @@ export default function AdminPaymentsScreen() {
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Confirm Clear',
-          onPress: async () => {
-            setActionLoading(true);
-            try {
-              const response = await callAdminApi('bulk-mark-paid', { ids: idsToClear }, { timeoutMs: 25000 });
-              if (response && response.success) {
-                setSelectedIds([]);
-                setBulkMode(false);
-                queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
-                if (response.count === 0) {
-                  PremiumAlert.alert('Already Cleared', 'Selected payments were already marked as paid.');
-                } else {
-                  const clearedCount = typeof response.count === 'number' ? response.count : idsToClear.length;
-                  PremiumAlert.alert('Success', `Successfully cleared ${clearedCount} ${clearedCount === 1 ? 'payment' : 'payments'}.`);
-                }
-              } else {
-                const errMsg = String(response?.error || '');
-                const isTimeoutOrNetwork = /timeout|timed out|abort|network/i.test(errMsg);
-                if (isTimeoutOrNetwork) {
-                  queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
-                  PremiumAlert.alert('Syncing Status', 'The request timed out or lost connection. Refreshing the list to verify if payments were cleared.');
-                } else {
-                  PremiumAlert.alert('Error', errMsg || 'Failed bulk marks.');
-                }
-              }
-            } catch (e: any) {
-              queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
-              PremiumAlert.alert('Syncing Status', 'The request timed out or lost connection. Refreshing the list to verify if payments were cleared.');
-            } finally {
-              setActionLoading(false);
-            }
-          },
+          onPress: () => executeBulkClear(idsToClear),
         },
       ]
     );
@@ -1482,49 +1509,44 @@ export default function AdminPaymentsScreen() {
     };
   };
 
-  const handleMarkPaid = async (paymentId: string) => {
+  const executeOptimisticPaymentAction = async (
+    action: 'mark-payment-paid' | 'approve-payment-proof',
+    paymentId: string,
+    successMessage: string,
+    failureMessage: string,
+  ) => {
     setActionLoading(true);
     setIsDetailsOpen(false);
-    const rollback = await applyOptimisticMarkPaid(paymentId);
     try {
-      const response = await callAdminApi('mark-payment-paid', { id: paymentId });
-      if (response.success) {
-        PremiumAlert.alert('Success', 'Payment marked as cleared.');
-        queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
-      } else {
-        rollback();
-        PremiumAlert.alert('Error', response.error || 'Failed to mark payment as paid.');
-      }
-    } catch (e: any) {
-      rollback();
-      queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
-      PremiumAlert.alert('Network Error', e?.message || 'Server did not respond.');
+      const outcome = await runOptimisticMarkPaidAction({
+        action,
+        paymentId,
+        applyOptimistic: applyOptimisticMarkPaid,
+        invalidate: () => queryClient.invalidateQueries({ queryKey: ['admin-payments'] }),
+        successMessage,
+        failureMessage,
+      });
+      PremiumAlert.alert(outcome.title, outcome.message);
     } finally {
       setActionLoading(false);
     }
   };
 
-  const handleApproveProof = async (paymentId: string) => {
-    setActionLoading(true);
-    setIsDetailsOpen(false);
-    const rollback = await applyOptimisticMarkPaid(paymentId);
-    try {
-      const response = await callAdminApi('approve-payment-proof', { id: paymentId });
-      if (response.success) {
-        PremiumAlert.alert('Success', 'Payment proof approved and verified.');
-        queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
-      } else {
-        rollback();
-        PremiumAlert.alert('Error', response.error || 'Failed to verify payment proof.');
-      }
-    } catch (e: any) {
-      rollback();
-      queryClient.invalidateQueries({ queryKey: ['admin-payments'] });
-      PremiumAlert.alert('Network Error', e?.message || 'Server did not respond.');
-    } finally {
-      setActionLoading(false);
-    }
-  };
+  const handleMarkPaid = (paymentId: string) =>
+    executeOptimisticPaymentAction(
+      'mark-payment-paid',
+      paymentId,
+      'Payment marked as cleared.',
+      'Failed to mark payment as paid.',
+    );
+
+  const handleApproveProof = (paymentId: string) =>
+    executeOptimisticPaymentAction(
+      'approve-payment-proof',
+      paymentId,
+      'Payment proof approved and verified.',
+      'Failed to verify payment proof.',
+    );
 
   const handleRejectProofSubmit = async () => {
     setActionLoading(true);
@@ -3383,7 +3405,11 @@ export default function AdminPaymentsScreen() {
           )}
           <View style={{ flexDirection: 'column', flex: 1, marginRight: 12 }} accessibilityLiveRegion="polite">
             <Text style={[styles.bulkLabel, { color: t.textPrimary }]}>
-              {actionLoading ? `Clearing ${selectedIds.length} ${selectedIds.length === 1 ? 'payment' : 'payments'}...` : `${selectedIds.length} Selected`}
+              {actionLoading
+                ? bulkProgress
+                  ? `Clearing ${bulkProgress.current} of ${bulkProgress.total}...`
+                  : `Clearing ${selectedIds.length} ${selectedIds.length === 1 ? 'payment' : 'payments'}...`
+                : `${selectedIds.length} Selected`}
             </Text>
             {selectedPaymentsSummary.clientString ? (
               <Text style={{ color: t.textSecondary, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
@@ -3413,7 +3439,9 @@ export default function AdminPaymentsScreen() {
               {actionLoading ? (
                 <>
                   <ActivityIndicator size="small" color="#fff" />
-                  <Text style={styles.bulkConfirmBtnText}>Clearing...</Text>
+                  <Text style={styles.bulkConfirmBtnText}>
+                    {bulkProgress ? `${bulkProgress.current}/${bulkProgress.total}` : 'Clearing...'}
+                  </Text>
                 </>
               ) : (
                 <Text style={styles.bulkConfirmBtnText}>Verify Paid</Text>

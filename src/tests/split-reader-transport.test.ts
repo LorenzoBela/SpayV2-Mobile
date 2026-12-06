@@ -28,10 +28,15 @@ vi.mock('expo-secure-store', () => ({ getItemAsync: state.storageGet }));
 vi.mock('@trpc/react-query', () => ({ createTRPCReact: () => ({}) }));
 vi.mock('@trpc/client', () => ({
   httpBatchLink: (options: unknown) => options,
+  httpLink: (options: unknown) => options,
+  splitLink: (options: unknown) => options,
   createTRPCClient: () => ({ admin: {
     dispatch: { query: state.queryDispatch, mutate: state.dispatch },
     exportReport: { query: state.exportReport },
   } }),
+}));
+vi.mock('../utils/posthog', () => ({
+  posthog: { capture: vi.fn() },
 }));
 vi.mock('../services/notificationService', () => ({
   fetchNotifications: vi.fn(), markNotificationRead: vi.fn(),

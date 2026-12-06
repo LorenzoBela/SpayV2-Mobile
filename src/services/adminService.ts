@@ -3,6 +3,8 @@ import { keepPreviousData } from '@tanstack/react-query';
 import { supabase } from '../utils/supabase';
 import * as authProfileNamespace from '../utils/authProfile';
 import { getTrpcHeaders, trpcVanillaClient } from '../utils/trpc';
+import { posthog } from '../utils/posthog';
+import { generateIdempotencyKey } from '../core/network/idempotencyInterceptor';
 import { SPLIT_READER_HEADERS } from '../utils/split-reader-contract';
 import { withDeadline } from '../utils/networkResilience';
 import {
@@ -13,7 +15,93 @@ import {
 } from './notificationService';
 
 const ADMIN_REST_TIMEOUT_MS = 8000;
+const SCHEDULER_TIMEOUT_MS = 30000;
+const BUSY_RETRY_MIN_MS = 150;
+const BUSY_RETRY_JITTER_MS = 250;
+export const BULK_MARK_PAID_CHUNK_SIZE = 25;
+const READ_ONLY_ACTION_PREFIXES = ['fetch-', 'get-', 'preview-', 'export-'];
 const adminFailureCauses = new WeakMap<object, unknown>();
+
+export class UncertainResultError extends Error {
+  action: string;
+  operationKey?: string;
+
+  constructor(action: string, operationKey?: string, message?: string) {
+    super(message || `Request for ${action} timed out; server state is uncertain.`);
+    this.name = 'UncertainResultError';
+    this.action = action;
+    this.operationKey = operationKey;
+  }
+}
+
+export function isUncertainResultError(err: unknown): err is UncertainResultError {
+  return err instanceof UncertainResultError || (err instanceof Error && err.name === 'UncertainResultError');
+}
+
+const isWriteAdminAction = (action: string): boolean =>
+  !READ_ONLY_ACTION_PREFIXES.some((prefix) => action.startsWith(prefix));
+
+function trackAdminWriteFailed(action: string, reason: string): void {
+  try {
+    posthog.capture('admin_write_failed', { action, reason });
+  } catch {
+    // Telemetry must never block or mask write error handling.
+  }
+}
+
+function isTimeoutError(err: unknown, externalSignal?: AbortSignal): boolean {
+  if (externalSignal?.aborted) return false;
+  if (!err || typeof err !== 'object') return false;
+  const record = err as Record<string, any>;
+  const cause = record.cause as Record<string, any> | undefined;
+  return (
+    record.name === 'TimeoutError' ||
+    cause?.name === 'TimeoutError' ||
+    cause?.cause?.name === 'TimeoutError'
+  );
+}
+
+function deriveWriteFailureReason(res: any, cause?: unknown): string {
+  if (res?.code === 'BUSY_RETRY') return 'busy_retry';
+  if (typeof res?.code === 'string' && res.code.length > 0) return res.code.toLowerCase();
+  if (cause && typeof cause === 'object') {
+    const record = cause as Record<string, any>;
+    if (record.name === 'AbortError') return 'aborted';
+    const status = record.data?.httpStatus ?? record.status ?? record.statusCode;
+    if (typeof status === 'number') return `http_${status}`;
+    if (typeof record.data?.code === 'string') return record.data.code.toLowerCase();
+  }
+  return 'action_failed';
+}
+
+function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(typeof signal.reason === 'string' ? signal.reason : undefined));
+  }
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      reject(createAbortError(typeof signal?.reason === 'string' ? signal.reason : undefined));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+function isRetryableBusyResult(res: any): boolean {
+  return Boolean(
+    res &&
+      typeof res === 'object' &&
+      res.success === false &&
+      res.code === 'BUSY_RETRY' &&
+      (!Array.isArray(res.paid) || res.paid.length === 0),
+  );
+}
 
 function createAbortError(message = 'Aborted'): Error {
   const err = new Error(message);
@@ -159,7 +247,15 @@ export const callAdminApi = async (
 ) => {
   const signal = opts?.signal;
   const restTimeoutMs = opts?.timeoutMs ?? ADMIN_REST_TIMEOUT_MS;
+  const isWrite = isWriteAdminAction(action);
+  const operationKey: string | undefined = isWrite
+    ? (typeof bodyData?.operationKey === 'string' && bodyData.operationKey.length > 0
+        ? bodyData.operationKey
+        : generateIdempotencyKey())
+    : undefined;
+
   if (signal?.aborted) {
+    if (isWrite) trackAdminWriteFailed(action, 'aborted');
     return recordFailureCause(
       { success: false, error: 'Request aborted.' },
       createAbortError(
@@ -168,100 +264,307 @@ export const callAdminApi = async (
     );
   }
 
-  DeviceEventEmitter.emit('progress-start', action);
-  try {
+  const executeAttempt = async () => {
     // dispatch is a mutation on the server, including its read-only actions.
-    const input = { action, ...bodyData };
-    const result = signal
-      ? await (trpcVanillaClient.admin as any).dispatch.mutate(input, { signal })
-      : await (trpcVanillaClient.admin as any).dispatch.mutate(input);
-    return result;
-  } catch (trpcError: any) {
-    if (shouldSkipRestFallback(trpcError, signal)) {
-      return recordFailureCause(
-        { success: false, error: trpcError?.message || 'Network error executing request.' },
-        signal?.aborted ? createAbortError() : trpcError,
-      );
+    const input = isWrite
+      ? { action, ...bodyData, operationKey }
+      : { action, ...bodyData };
+    const trpcOptions: Record<string, any> = {};
+    if (signal) trpcOptions.signal = signal;
+    if (opts?.timeoutMs !== undefined) {
+      trpcOptions.context = { timeoutMs: opts.timeoutMs };
     }
 
-    console.warn(`[adminService] tRPC failed for action ${action}, falling back to REST:`, trpcError);
-
-    // 2. Fallback to original REST logic (bounded by 8s deadline + caller signal)
     try {
-      return await withDeadline(
-        async (attemptSignal) => {
-          let token: string | null = null;
-          try {
-            const authMod = authProfileNamespace as Record<string, any>;
-            if (typeof authMod.getCachedAccessToken === 'function') {
-              token = authMod.getCachedAccessToken();
+      const dispatchMutate = (trpcVanillaClient.admin as any).dispatch.mutate;
+      return Object.keys(trpcOptions).length > 0
+        ? await dispatchMutate(input, trpcOptions)
+        : await dispatchMutate(input);
+    } catch (trpcError: any) {
+      if (isWrite && isTimeoutError(trpcError, signal)) {
+        trackAdminWriteFailed(action, 'timeout');
+        throw new UncertainResultError(action, operationKey, trpcError?.message);
+      }
+
+      if (shouldSkipRestFallback(trpcError, signal)) {
+        return recordFailureCause(
+          { success: false, error: trpcError?.message || 'Network error executing request.' },
+          signal?.aborted ? createAbortError() : trpcError,
+        );
+      }
+
+      console.warn(`[adminService] tRPC failed for action ${action}, falling back to REST:`, trpcError);
+
+      // 2. Fallback to original REST logic (bounded by restTimeoutMs + caller signal)
+      try {
+        return await withDeadline(
+          async (attemptSignal) => {
+            let token: string | null = null;
+            try {
+              const authMod = authProfileNamespace as Record<string, any>;
+              if (typeof authMod.getCachedAccessToken === 'function') {
+                token = authMod.getCachedAccessToken();
+              }
+              if (!token && typeof authMod.getSessionWithTimeout === 'function') {
+                const session = await authMod.getSessionWithTimeout(3000, attemptSignal);
+                token = session?.access_token ?? null;
+              }
+            } catch {
+              // Partial Vitest mocks of authProfile may omit helpers.
             }
-            if (!token && typeof authMod.getSessionWithTimeout === 'function') {
-              const session = await authMod.getSessionWithTimeout(3000, attemptSignal);
+            if (!token) {
+              const { data: { session } } = await supabase.auth.getSession();
               token = session?.access_token ?? null;
             }
-          } catch {
-            // Partial Vitest mocks of authProfile may omit helpers.
-          }
-          if (!token) {
-            const { data: { session } } = await supabase.auth.getSession();
-            token = session?.access_token ?? null;
-          }
-          if (attemptSignal.aborted) {
-            throw attemptSignal.reason ?? createAbortError();
-          }
-          const apiUrl = getApiUrl();
-
-          const response = await fetch(`${apiUrl}/api/admin/actions`, {
-            method: 'POST',
-            headers: {
-              ...SPLIT_READER_HEADERS,
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              action,
-              ...bodyData,
-            }),
-            signal: attemptSignal,
-          });
-
-          if (!response.ok) {
-            const errText = await response.text();
-            let errMsg = 'Failed to execute admin action.';
-            let errorCode: string | undefined;
-            try {
-              const parsed = JSON.parse(errText);
-              errMsg = parsed.error || parsed.message || errMsg;
-              errorCode = typeof parsed.code === 'string' ? parsed.code : undefined;
-            } catch {
-              if (errText && !/^\s*</.test(errText)) {
-                errMsg = errText.slice(0, 100);
-              }
+            if (attemptSignal.aborted) {
+              throw attemptSignal.reason ?? createAbortError();
             }
-            return recordFailureCause(
-              { success: false, error: errMsg, ...(errorCode ? { code: errorCode } : {}) },
-              { status: response.status, code: errorCode },
-            );
-          }
+            const apiUrl = getApiUrl();
 
-          return await response.json();
-        },
-        restTimeoutMs,
-        signal,
-        `Admin action ${action}`,
-      );
-    } catch (error: any) {
-      console.error(`[adminService] REST fallback error running action ${action}:`, error);
-      return recordFailureCause(
-        { success: false, error: error?.message || 'Network error executing request.' },
-        error,
-      );
+            const response = await fetch(`${apiUrl}/api/admin/actions`, {
+              method: 'POST',
+              headers: {
+                ...SPLIT_READER_HEADERS,
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`,
+              },
+              body: JSON.stringify(input),
+              signal: attemptSignal,
+            });
+
+            if (!response.ok) {
+              const errText = await response.text();
+              let errMsg = 'Failed to execute admin action.';
+              let errorCode: string | undefined;
+              try {
+                const parsed = JSON.parse(errText);
+                errMsg = parsed.error || parsed.message || errMsg;
+                errorCode = typeof parsed.code === 'string' ? parsed.code : undefined;
+              } catch {
+                if (errText && !/^\s*</.test(errText)) {
+                  errMsg = errText.slice(0, 100);
+                }
+              }
+              return recordFailureCause(
+                { success: false, error: errMsg, ...(errorCode ? { code: errorCode } : {}) },
+                { status: response.status, code: errorCode },
+              );
+            }
+
+            return await response.json();
+          },
+          restTimeoutMs,
+          signal,
+          `Admin action ${action}`,
+        );
+      } catch (error: any) {
+        if (isWrite && isTimeoutError(error, signal)) {
+          trackAdminWriteFailed(action, 'timeout');
+          throw new UncertainResultError(action, operationKey, error?.message);
+        }
+        console.error(`[adminService] REST fallback error running action ${action}:`, error);
+        return recordFailureCause(
+          { success: false, error: error?.message || 'Network error executing request.' },
+          error,
+        );
+      }
     }
+  };
+
+  DeviceEventEmitter.emit('progress-start', action);
+  try {
+    let result = await executeAttempt();
+
+    if (isRetryableBusyResult(result)) {
+      const jitterDelay = BUSY_RETRY_MIN_MS + Math.floor(Math.random() * BUSY_RETRY_JITTER_MS);
+      try {
+        await waitWithAbort(jitterDelay, signal);
+        result = await executeAttempt();
+      } catch (retryErr: any) {
+        if (isUncertainResultError(retryErr)) throw retryErr;
+        if (isWrite) trackAdminWriteFailed(action, 'aborted');
+        return recordFailureCause(
+          { success: false, error: retryErr?.message || 'Request aborted.' },
+          retryErr,
+        );
+      }
+    }
+
+    if (result && typeof result === 'object' && result.success === false && result.code === 'BUSY_RETRY') {
+      result = {
+        ...result,
+        error: result.error || 'Another update is in progress',
+      };
+    }
+
+    if (isWrite && (!result || result.success === false)) {
+      trackAdminWriteFailed(action, deriveWriteFailureReason(result, adminFailureCauses.get(result as object)));
+    }
+
+    return result;
   } finally {
     DeviceEventEmitter.emit('progress-finish', action);
   }
 };
+
+export interface BulkMarkPaidProgress {
+  completedChunks: number;
+  currentChunk: number;
+  totalChunks: number;
+  paidCount: number;
+  skippedCount: number;
+}
+
+export interface BulkMarkPaidResult {
+  success: boolean;
+  paid: string[];
+  skipped: string[];
+  failed: string[];
+  remainingIds: string[];
+  error?: string;
+  code?: string;
+  timedOut?: boolean;
+}
+
+export async function bulkMarkPaidInChunks(
+  ids: string[],
+  opts?: {
+    chunkSize?: number;
+    timeoutMs?: number;
+    operationKey?: string;
+    onProgress?: (progress: BulkMarkPaidProgress) => void;
+  },
+): Promise<BulkMarkPaidResult> {
+  const chunkSize = Math.max(1, opts?.chunkSize ?? BULK_MARK_PAID_CHUNK_SIZE);
+  const timeoutMs = opts?.timeoutMs ?? 25000;
+  const operationKey = opts?.operationKey ?? generateIdempotencyKey();
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    chunks.push(ids.slice(i, i + chunkSize));
+  }
+  if (chunks.length === 0) {
+    return { success: true, paid: [], skipped: [], failed: [], remainingIds: [] };
+  }
+
+  const paid: string[] = [];
+  const skipped: string[] = [];
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i];
+    opts?.onProgress?.({
+      completedChunks: i,
+      currentChunk: i + 1,
+      totalChunks: chunks.length,
+      paidCount: paid.length,
+      skippedCount: skipped.length,
+    });
+
+    let res: any;
+    try {
+      res = await callAdminApi(
+        'bulk-mark-paid',
+        { ids: chunk, operationKey, chunkIndex: i, totalChunks: chunks.length },
+        { timeoutMs },
+      );
+    } catch (err: any) {
+      const remainingIds = chunks.slice(i).flat();
+      return {
+        success: false,
+        paid,
+        skipped,
+        failed: chunk,
+        remainingIds,
+        error: err?.message || 'Request timed out.',
+        timedOut: isUncertainResultError(err),
+      };
+    }
+
+    const hasArrays = Array.isArray(res?.paid) || Array.isArray(res?.skipped);
+    if (res && res.success) {
+      if (hasArrays) {
+        if (Array.isArray(res.paid)) paid.push(...res.paid);
+        if (Array.isArray(res.skipped)) skipped.push(...res.skipped);
+      } else if (res.count === 0) {
+        skipped.push(...chunk);
+      } else {
+        paid.push(...chunk);
+      }
+      continue;
+    }
+
+    const chunkPaid: string[] = Array.isArray(res?.paid) ? res.paid : [];
+    const chunkSkipped: string[] = Array.isArray(res?.skipped) ? res.skipped : [];
+    paid.push(...chunkPaid);
+    skipped.push(...chunkSkipped);
+    const settledSet = new Set([...chunkPaid, ...chunkSkipped]);
+    const chunkFailed: string[] =
+      Array.isArray(res?.failed) && res.failed.length > 0
+        ? res.failed
+        : chunk.filter((id) => !settledSet.has(id));
+    const remainingIds = [...chunkFailed, ...chunks.slice(i + 1).flat()];
+
+    return {
+      success: false,
+      paid,
+      skipped,
+      failed: chunkFailed,
+      remainingIds,
+      error: res?.error || 'Failed bulk marks.',
+      code: res?.code,
+      timedOut: false,
+    };
+  }
+
+  return { success: true, paid, skipped, failed: [], remainingIds: [] };
+}
+
+export interface OptimisticMarkPaidOutcome {
+  status: 'success' | 'uncertain' | 'error';
+  title: string;
+  message: string;
+}
+
+export async function runOptimisticMarkPaidAction(opts: {
+  action: 'mark-payment-paid' | 'approve-payment-proof';
+  paymentId: string;
+  applyOptimistic: (paymentId: string) => Promise<() => void>;
+  invalidate: () => void | Promise<void>;
+  successMessage: string;
+  failureMessage: string;
+}): Promise<OptimisticMarkPaidOutcome> {
+  const rollback = await opts.applyOptimistic(opts.paymentId);
+  try {
+    const response = await callAdminApi(opts.action, { id: opts.paymentId });
+    if (response?.success) {
+      await opts.invalidate();
+      return { status: 'success', title: 'Success', message: opts.successMessage };
+    }
+    rollback();
+    return {
+      status: 'error',
+      title: 'Error',
+      message: response?.error || opts.failureMessage,
+    };
+  } catch (e: any) {
+    if (isUncertainResultError(e)) {
+      // Keep optimistic state on client timeout and let refetch confirm server truth.
+      await opts.invalidate();
+      return {
+        status: 'uncertain',
+        title: 'Checking Status',
+        message: 'Request timed out. Refreshing payment status to verify with the server.',
+      };
+    }
+    rollback();
+    await opts.invalidate();
+    return {
+      status: 'error',
+      title: 'Network Error',
+      message: e?.message || 'Server did not respond.',
+    };
+  }
+}
 
 export const getExportLedgerCsv = async (
   filters: {
@@ -561,23 +864,32 @@ export const sendAdminAnnouncement = async (title: string, body: string, target:
 
 export const triggerNotificationScheduler = async () => {
   try {
-    const { data: { session } } = await supabase.auth.getSession();
-    const token = session?.access_token;
-    const apiUrl = getApiUrl();
+    return await withDeadline(
+      async (signal) => {
+        const { data: { session } } = await supabase.auth.getSession();
+        const token = session?.access_token;
+        const apiUrl = getApiUrl();
 
-    const response = await fetch(`${apiUrl}/api/notifications/scheduler`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
+        const response = await fetch(`${apiUrl}/api/notifications/scheduler`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+          },
+          signal,
+        });
+
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(result?.error || `Server returned status ${response.status}`);
+        }
+        return result;
       },
-    });
-
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(result?.error || `Server returned status ${response.status}`);
-    }
-    return result;
+      SCHEDULER_TIMEOUT_MS,
+      undefined,
+      'triggerNotificationScheduler',
+    );
   } catch (error: any) {
+    trackAdminWriteFailed('trigger-notification-scheduler', isTimeoutError(error) ? 'timeout' : 'scheduler_error');
     console.error('[adminService] Error triggering notification scheduler:', error);
     return { success: false, error: error?.message || 'Failed to trigger scheduler.' };
   }

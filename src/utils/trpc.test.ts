@@ -31,6 +31,8 @@ vi.mock('@trpc/react-query', () => ({
 vi.mock('@trpc/client', () => ({
   createTRPCClient: () => ({}),
   httpBatchLink: (options: unknown) => options,
+  httpLink: (options: unknown) => options,
+  splitLink: (options: unknown) => options,
 }));
 
 import { clearMemoryProfileCache, setCachedAuthSession } from './authProfile';
