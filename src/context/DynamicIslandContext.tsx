@@ -11,6 +11,16 @@ import { AppState, Linking } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../utils/supabase';
+import {
+  getCachedUserProfile,
+  getLinkedProfileForUser,
+  getSessionWithTimeout,
+  getStoredSessionWithTimeout,
+} from '../utils/authProfile';
+import {
+  fetchUnreadNotificationCount,
+  subscribeUserNotifications,
+} from '../hooks/useNotifications';
 import { parseShopeeShareText } from '../utils/shopeeParser';
 import {
   getLiveWeatherSnapshot,
@@ -662,75 +672,6 @@ export const DynamicIslandProvider: React.FC<{
     [triggerIsland]
   );
 
-  const handleIncomingPayment = useCallback(
-    (newPayment: any) => {
-      if (!newPayment) return;
-
-      const rawAmount = Number(
-        newPayment.amount_due || newPayment.amount_paid || newPayment.amountDue || 0
-      );
-      const formattedAmount = `₱${rawAmount.toLocaleString('en-PH', {
-        minimumFractionDigits: 2,
-      })}`;
-
-      if (newPayment.is_paid) {
-        const isAdmin = userRole === 'ADMIN' || activeRole === 'admin';
-        triggerIsland({
-          id: `payment_${newPayment.id}_${Date.now()}`,
-          type: isAdmin ? 'admin_client_payment' : 'payment_success',
-          title: isAdmin ? 'Client Payment Received' : 'Payment Successful',
-          subtitle: isAdmin
-            ? 'Client account balance updated'
-            : 'Payment has been processed and cleared',
-          amount: formattedAmount,
-          compactText: isAdmin ? 'Payment Received' : 'Payment Cleared',
-          compactBadge: formattedAmount,
-          detailLeft: 'Status: Paid Clear',
-          detailRight: 'Receipt ✓',
-          durationMs: 7000,
-        });
-      } else if (newPayment.due_date && new Date(newPayment.due_date).getTime() < Date.now()) {
-        const dueFormatted = new Date(newPayment.due_date).toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-        });
-        triggerIsland({
-          id: `overdue_${newPayment.id}_${Date.now()}`,
-          type: 'overdue_alert',
-          title: 'Payment Overdue Alert',
-          subtitle: `Installment overdue since ${dueFormatted}`,
-          amount: formattedAmount,
-          compactText: 'Overdue Due',
-          compactBadge: 'Overdue',
-          detailLeft: `Due: ${dueFormatted}`,
-          detailRight: 'Pay Now',
-          actionText: 'Review Overdue Due',
-          durationMs: 9000,
-        });
-      } else {
-        const dueFormatted = newPayment.due_date
-          ? new Date(newPayment.due_date).toLocaleDateString('en-US', {
-              month: 'short',
-              day: 'numeric',
-            })
-          : 'Upcoming';
-        triggerIsland({
-          id: `payment_sched_${newPayment.id}_${Date.now()}`,
-          type: 'payment',
-          title: 'Payment Due Scheduled',
-          subtitle: `Due date on ${dueFormatted}`,
-          amount: formattedAmount,
-          compactText: 'Scheduled Payment',
-          compactBadge: formattedAmount,
-          detailLeft: `Due: ${dueFormatted}`,
-          detailRight: 'View',
-          durationMs: 6000,
-        });
-      }
-    },
-    [userRole, activeRole, triggerIsland]
-  );
-
   const checkMissedNotifications = useCallback(async () => {
     if (!sessionExists || !activeRole) return;
 
@@ -745,48 +686,61 @@ export const DynamicIslandProvider: React.FC<{
       let userFirstName = userNameRef.current;
       let avatar = userAvatarRef.current;
 
-      const { data: authData } = await supabase.auth.getUser();
-      if (authData?.user) {
-        currentUserIdRef.current = authData.user.id;
-        try {
-          const { data: profile } = await supabase
-            .from('profiles')
-            .select('name')
-            .eq('id', authData.user.id)
-            .maybeSingle();
+      // Read local session claims + MMKV cache without firing a network user fetch.
+      const storedSession = await getStoredSessionWithTimeout(1500).catch(() => null);
+      const localSession = storedSession ?? (await getSessionWithTimeout(3000).catch(() => null));
+      const localUser = localSession?.user ?? null;
+      const targetUserId = propUserId || currentUserIdRef.current || localUser?.id;
+      if (targetUserId) {
+        currentUserIdRef.current = targetUserId;
+      }
 
-          if (profile?.name) {
-            userFirstName = extractFirstName(profile.name, authData.user.email);
+      const cachedProfile = localUser?.id ? getCachedUserProfile(localUser.id) : null;
+      const matchesCachedProfile = Boolean(
+        cachedProfile && (!propUserId || cachedProfile.linkedProfileId === propUserId),
+      );
+
+      if (matchesCachedProfile && cachedProfile?.name) {
+        userFirstName = extractFirstName(cachedProfile.name, localUser?.email);
+      } else if (localUser) {
+        const rawMetaName =
+          localUser.user_metadata?.first_name ||
+          localUser.user_metadata?.full_name ||
+          localUser.user_metadata?.name;
+        if (rawMetaName || localUser.email) {
+          userFirstName = extractFirstName(rawMetaName, localUser.email);
+        } else {
+          try {
+            const profile = await getLinkedProfileForUser({
+              id: localUser.id,
+              email: localUser.email,
+            });
+            if (profile?.name) {
+              userFirstName = extractFirstName(profile.name, localUser.email);
+            }
+          } catch {
+            // Fallback to existing name
           }
-        } catch {
-          // Fallback
         }
+      }
 
-        if (!userFirstName || userFirstName === 'Lorenzo') {
-          const rawName =
-            authData.user.user_metadata?.first_name ||
-            authData.user.user_metadata?.full_name ||
-            authData.user.user_metadata?.name;
-          userFirstName = extractFirstName(rawName, authData.user.email);
-        }
+      if (!avatar && localUser) {
+        avatar =
+          (matchesCachedProfile ? cachedProfile?.avatarUrl : null) ||
+          localUser.user_metadata?.avatar_url ||
+          localUser.user_metadata?.picture ||
+          localUser.user_metadata?.profile_photo ||
+          localUser.user_metadata?.avatar ||
+          '';
+      }
 
-        if (!avatar) {
-          avatar =
-            authData.user.user_metadata?.avatar_url ||
-            authData.user.user_metadata?.picture ||
-            authData.user.user_metadata?.profile_photo ||
-            authData.user.user_metadata?.avatar ||
-            '';
-        }
-
-        if (userFirstName) {
-          userNameRef.current = userFirstName;
-          setUserName(userFirstName);
-        }
-        if (avatar) {
-          userAvatarRef.current = avatar;
-          setUserAvatarUrl(avatar);
-        }
+      if (userFirstName) {
+        userNameRef.current = userFirstName;
+        setUserName(userFirstName);
+      }
+      if (avatar) {
+        userAvatarRef.current = avatar;
+        setUserAvatarUrl(avatar);
       }
 
       const [recentPaymentsRes, recentOverdueRes, unreadCountRes] = await Promise.allSettled([
@@ -802,15 +756,12 @@ export const DynamicIslandProvider: React.FC<{
           .eq('is_paid', false)
           .lt('due_date', new Date().toISOString())
           .limit(10),
-        supabase
-          .from('notifications')
-          .select('id', { count: 'exact', head: true })
-          .is('read_at', null),
+        targetUserId ? fetchUnreadNotificationCount(targetUserId) : Promise.resolve(0),
       ]);
 
       const paymentsList = recentPaymentsRes.status === 'fulfilled' ? (recentPaymentsRes.value.data as any[]) || [] : [];
       const overdueList = recentOverdueRes.status === 'fulfilled' ? (recentOverdueRes.value.data as any[]) || [] : [];
-      const unreadTotal = unreadCountRes.status === 'fulfilled' ? (unreadCountRes.value.count || 0) : 0;
+      const unreadTotal = unreadCountRes.status === 'fulfilled' ? unreadCountRes.value : 0;
       const totalMissed = paymentsList.length + overdueList.length;
 
       setMissedCount(totalMissed + unreadTotal);
@@ -924,7 +875,7 @@ export const DynamicIslandProvider: React.FC<{
     } catch (err) {
       console.warn('[Mobile DynamicIsland] Catch-up error:', err);
     }
-  }, [sessionExists, activeRole, userRole, triggerIsland, setSecondaryEvent]);
+  }, [sessionExists, activeRole, userRole, propUserId, triggerIsland, setSecondaryEvent]);
 
   // Trigger check ONLY when sessionExists and activeRole transition to valid
   useEffect(() => {
@@ -966,38 +917,13 @@ export const DynamicIslandProvider: React.FC<{
     };
   }, []);
 
-  // Supabase Realtime channel subscription for notifications and payments
+  // Subscribe to the merged user-filtered notifications channel (no unfiltered table listeners)
   useEffect(() => {
-    if (!sessionExists) return;
-
-    const uniqueChannelId = `dynamic_island_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const channel = supabase.channel(uniqueChannelId);
-
-    channel
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'notifications' },
-        (payload) => {
-          if (payload.eventType === 'INSERT' && payload.new) {
-            handleIncomingNotification(payload.new);
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'payments' },
-        (payload) => {
-          if ((payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') && payload.new) {
-            handleIncomingPayment(payload.new);
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      void supabase.removeChannel(channel);
-    };
-  }, [sessionExists, handleIncomingNotification, handleIncomingPayment]);
+    if (!sessionExists || !propUserId) return;
+    return subscribeUserNotifications(propUserId, {
+      onInsert: handleIncomingNotification,
+    });
+  }, [sessionExists, propUserId, handleIncomingNotification]);
 
   // Timer cleanup on unmount
   useEffect(() => {

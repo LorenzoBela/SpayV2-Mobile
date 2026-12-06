@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, InteractionManager, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Download, RefreshCw } from 'lucide-react-native';
 import {
   checkForConfiguredApkUpdateAsync,
@@ -11,6 +11,7 @@ import {
 import OTAUpdateModal from './OTAUpdateModal';
 
 const CHECK_COOLDOWN_MS = 5 * 60 * 1000;
+const UPDATE_CHECK_STARTUP_DELAY_MS = 3500;
 
 export default function AppUpdateGate() {
   const [updateType, setUpdateType] = useState<'none' | 'ota' | 'apk'>('none');
@@ -75,9 +76,24 @@ export default function AppUpdateGate() {
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      void runUpdateCheck(true);
-    }, 1500);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let interactionHandle: { cancel?: () => void } | undefined;
+
+    const scheduleCheck = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        if (!cancelled) {
+          void runUpdateCheck(true);
+        }
+      }, UPDATE_CHECK_STARTUP_DELAY_MS);
+    };
+
+    if (typeof InteractionManager?.runAfterInteractions === 'function') {
+      interactionHandle = InteractionManager.runAfterInteractions(scheduleCheck);
+    } else {
+      scheduleCheck();
+    }
 
     const subscription = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
@@ -86,7 +102,11 @@ export default function AppUpdateGate() {
     });
 
     return () => {
-      clearTimeout(timer);
+      cancelled = true;
+      interactionHandle?.cancel?.();
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
       subscription.remove();
     };
   }, [runUpdateCheck]);

@@ -1,6 +1,7 @@
 import type { Session, User } from '@supabase/supabase-js';
 
 import { supabase, expoSecureStorage } from './supabase';
+import * as supabaseNamespace from './supabase';
 import { storage } from './queryPersister';
 import { withDeadline } from './networkResilience';
 
@@ -129,6 +130,155 @@ export async function getSessionWithTimeout(
   );
 }
 
+const DEFAULT_AUTH_STORAGE_KEY = 'sb-drzqsptxeqsgnkythenv-auth-token';
+
+function isValidStoredSession(value: unknown): value is Session {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Record<string, any>;
+  return (
+    typeof record.access_token === 'string' &&
+    record.access_token.length > 0 &&
+    typeof record.refresh_token === 'string' &&
+    typeof record.expires_at === 'number' &&
+    typeof record.user?.id === 'string' &&
+    record.user.id.length > 0
+  );
+}
+
+/** Reads the persisted session from SecureStore without acquiring GoTrue's network refresh lock. */
+export async function getStoredSessionWithTimeout(
+  timeoutMs = 1500,
+  signal?: AbortSignal,
+): Promise<Session | null> {
+  const storageKey =
+    (supabaseNamespace as Record<string, any>).SUPABASE_AUTH_STORAGE_KEY ||
+    DEFAULT_AUTH_STORAGE_KEY;
+  if (typeof expoSecureStorage?.getItem !== 'function') return null;
+
+  return withDeadline(
+    async () => {
+      const raw = await expoSecureStorage.getItem(storageKey);
+      if (!raw) return null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (!isValidStoredSession(parsed)) return null;
+        setCachedAuthSession(parsed);
+        return parsed;
+      } catch {
+        return null;
+      }
+    },
+    timeoutMs,
+    signal,
+    'auth.getStoredSession',
+  );
+}
+
+/** Returns matching MMKV cached profile only when the stored session already covers screening state. */
+export function getOptimisticStartupProfile(session: Session | null): CachedUserProfile | null {
+  if (!session?.user?.id) return null;
+  const cached = getCachedUserProfile(session.user.id);
+  if (!cached) return null;
+  if (cached.role !== 'ADMIN' && cached.verificationStatus == null) return null;
+  return cached;
+}
+
+const DEFINITIVE_AUTH_CODES = new Set([
+  'invalid_grant',
+  'refresh_token_not_found',
+  'invalid_refresh_token',
+  'refresh_token_already_used',
+  'session_not_found',
+  'session_expired',
+  'user_not_found',
+  'user_banned',
+  'bad_jwt',
+]);
+
+/** True only for non-retryable auth rejections; offline/network/timeout errors return false. */
+export function isDefinitiveAuthError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as Record<string, any>;
+  const name = String(record.name || '');
+  const code = String(record.code || '').toLowerCase();
+  const message = String(record.message || '').toLowerCase();
+
+  if (
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    name === 'AuthRetryableFetchError' ||
+    record.isAuthRetryableFetchError === true
+  ) {
+    return false;
+  }
+
+  if (
+    message.includes('network request failed') ||
+    message.includes('failed to fetch') ||
+    message.includes('timed out') ||
+    message.includes('timeout') ||
+    message.includes('offline') ||
+    message.includes('econn')
+  ) {
+    return false;
+  }
+
+  const status =
+    typeof record.status === 'number'
+      ? record.status
+      : typeof record.statusCode === 'number'
+        ? record.statusCode
+        : undefined;
+  if (status === 408 || status === 429 || (typeof status === 'number' && status >= 500)) {
+    return false;
+  }
+
+  if (DEFINITIVE_AUTH_CODES.has(code)) return true;
+  if (
+    message.includes('invalid refresh token') ||
+    message.includes('refresh token not found') ||
+    message.includes('refresh_token_not_found') ||
+    message.includes('invalid_grant') ||
+    message.includes('session_not_found') ||
+    message.includes('user not found') ||
+    message.includes('user from sub claim in jwt does not exist')
+  ) {
+    return true;
+  }
+
+  return status === 400 || status === 401 || status === 403;
+}
+
+export type BackgroundSessionRefreshResult =
+  | { status: 'refreshed'; session: Session }
+  | { status: 'signed_out' }
+  | { status: 'aborted' }
+  | { status: 'auth_failed'; error: unknown }
+  | { status: 'transient_error'; error: unknown };
+
+/** Refreshes/verifies a stored session in background; signs out locally only on definitive auth failure. */
+export async function verifyStoredSessionInBackground(
+  signal?: AbortSignal,
+  timeoutMs = 5000,
+): Promise<BackgroundSessionRefreshResult> {
+  try {
+    const freshSession = await getSessionWithTimeout(timeoutMs, signal);
+    if (signal?.aborted) return { status: 'aborted' };
+    if (!freshSession) return { status: 'signed_out' };
+    return { status: 'refreshed', session: freshSession };
+  } catch (error: any) {
+    if (signal?.aborted || error?.name === 'AbortError') {
+      return { status: 'aborted' };
+    }
+    if (isDefinitiveAuthError(error)) {
+      clearMemoryProfileCache();
+      await supabase.auth.signOut?.({ scope: 'local' }).catch(() => {});
+      return { status: 'auth_failed', error };
+    }
+    return { status: 'transient_error', error };
+  }
+}
+
 export function getLinkedProfileForUser(
   user: Pick<User, 'id' | 'email'>,
   options?: { signal?: AbortSignal; force?: boolean },
@@ -179,7 +329,7 @@ async function lookupLinkedProfile(
     return linkedProfile as LinkedProfile;
   }
 
-  const { data: profileById, error: idError } = await withAbortSignal(
+  const byIdPromise = withAbortSignal(
     supabase
       .from('profiles')
       .select(PROFILE_SELECT)
@@ -187,32 +337,27 @@ async function lookupLinkedProfile(
     signal,
   ).maybeSingle();
 
-  if (idError) {
-    throw idError;
-  }
+  const byEmailPromise = user.email
+    ? withAbortSignal(
+        supabase
+          .from('profiles')
+          .select(PROFILE_SELECT)
+          .ilike('email', user.email)
+          .limit(1),
+        signal,
+      ).maybeSingle()
+    : null;
 
-  if (profileById) {
-    return profileById;
-  }
+  const [idRes, emailRes] = await Promise.all([
+    byIdPromise,
+    byEmailPromise ?? Promise.resolve(null),
+  ]);
 
-  if (!user.email) {
-    return null;
-  }
-
-  const { data: profileByEmail, error: emailError } = await withAbortSignal(
-    supabase
-      .from('profiles')
-      .select(PROFILE_SELECT)
-      .ilike('email', user.email)
-      .limit(1),
-    signal,
-  ).maybeSingle();
-
-  if (emailError) {
-    throw emailError;
-  }
-
-  return profileByEmail;
+  if (idRes?.data) return idRes.data;
+  if (idRes?.error) throw idRes.error;
+  if (emailRes?.data) return emailRes.data;
+  if (emailRes?.error) throw emailRes.error;
+  return null;
 }
 
 let memoryProfileCache: { userId: string; profile: LinkedProfile | null; profileId: string; timestamp: number } | null = null;
