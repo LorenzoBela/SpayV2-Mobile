@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   generateIdempotencyKey,
+  isValidUuid,
+  ensureUuid,
   isMutationMethod,
   getExistingIdempotencyKey,
   attachIdempotencyKey,
@@ -19,6 +21,26 @@ describe('Idempotency Interceptor Module', () => {
     it('generates distinct unique keys on subsequent calls', () => {
       const keys = new Set(Array.from({ length: 50 }, () => generateIdempotencyKey()));
       expect(keys.size).toBe(50);
+    });
+  });
+
+  describe('isValidUuid & ensureUuid', () => {
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    it('validates canonical UUID strings and trims valid inputs', () => {
+      const valid = '11111111-2222-4333-8444-555555555555';
+      expect(isValidUuid(valid)).toBe(true);
+      expect(isValidUuid(`  ${valid}  `)).toBe(true);
+      expect(ensureUuid(`  ${valid}  `)).toBe(valid);
+    });
+
+    it('replaces missing, blank, or non-UUID values with a fresh UUID v4', () => {
+      expect(isValidUuid('not-a-uuid')).toBe(false);
+      expect(isValidUuid('   ')).toBe(false);
+      expect(isValidUuid(undefined)).toBe(false);
+      expect(ensureUuid('not-a-uuid')).toMatch(UUID_RE);
+      expect(ensureUuid('')).toMatch(UUID_RE);
+      expect(ensureUuid(null)).toMatch(UUID_RE);
     });
   });
 

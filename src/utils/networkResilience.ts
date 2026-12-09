@@ -109,24 +109,60 @@ export function withDeadline<T>(
   });
 }
 
-/**
- * Classifies whether a failure is transient and safe to retry.
- * Rejects 401/403 (and non-408/429 4xx), SPLIT_READER_UPGRADE_REQUIRED, and AbortError.
- */
-export function isRetryableNetworkError(err: unknown): boolean {
-  if (err == null) return false;
+export const PERMANENT_NETWORK_ERROR_CODES = new Set([
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+  'NOT_FOUND',
+  'BAD_REQUEST',
+  'CONFLICT',
+  'STALE_REVISION',
+  'REVISION_MISMATCH',
+  'SPLIT_REVISION_CONFLICT',
+  'PRECONDITION_FAILED',
+  'UNPROCESSABLE_CONTENT',
+  'METHOD_NOT_SUPPORTED',
+  'PARSE_ERROR',
+  'SPLIT_READER_UPGRADE_REQUIRED',
+  'VALIDATION_ERROR',
+  'INVALID_INPUT',
+  'INVALID_SPLIT',
+]);
+
+export function extractErrorHttpStatus(err: unknown, depth = 0): number | undefined {
+  if (!err || typeof err !== 'object' || depth > 3) return undefined;
+  const record = err as Record<string, any>;
+  const direct =
+    record.data?.httpStatus ??
+    record.status ??
+    record.statusCode ??
+    record.response?.status;
+  if (typeof direct === 'number') return direct;
+  if (typeof record.message === 'string') {
+    const match = /\bHTTP error (\d{3})\b/i.exec(record.message);
+    if (match) return Number(match[1]);
+  }
+  return record.cause ? extractErrorHttpStatus(record.cause, depth + 1) : undefined;
+}
+
+export function extractErrorCode(err: unknown, depth = 0): string | undefined {
+  if (!err || typeof err !== 'object' || depth > 3) return undefined;
+  const record = err as Record<string, any>;
+  const raw = record.code ?? record.data?.code;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw.trim().toUpperCase();
+  }
+  return record.cause ? extractErrorCode(record.cause, depth + 1) : undefined;
+}
+
+function isRetryableNetworkErrorAtDepth(err: unknown, depth: number): boolean {
+  if (err == null || depth > 3) return false;
   if (isSplitReaderUpgradeError(err)) return false;
 
   if (typeof err === 'object') {
     const record = err as Record<string, any>;
     if (record.name === 'AbortError') return false;
 
-    const status =
-      record.data?.httpStatus ??
-      record.status ??
-      record.statusCode ??
-      record.response?.status;
-
+    const status = extractErrorHttpStatus(record);
     if (
       typeof status === 'number' &&
       status >= 400 &&
@@ -137,18 +173,25 @@ export function isRetryableNetworkError(err: unknown): boolean {
       return false;
     }
 
-    const trpcCode = record.data?.code;
-    if (
-      trpcCode === 'UNAUTHORIZED' ||
-      trpcCode === 'FORBIDDEN' ||
-      trpcCode === 'NOT_FOUND' ||
-      trpcCode === 'BAD_REQUEST'
-    ) {
+    const rawCode = extractErrorCode(record);
+    if (rawCode && PERMANENT_NETWORK_ERROR_CODES.has(rawCode)) {
+      return false;
+    }
+
+    if (record.cause !== undefined && !isRetryableNetworkErrorAtDepth(record.cause, depth + 1)) {
       return false;
     }
   }
 
   return true;
+}
+
+/**
+ * Classifies whether a failure is transient and safe to retry.
+ * Rejects 401/403/409/non-408/429 4xx, CONFLICT, SPLIT_READER_UPGRADE_REQUIRED, and AbortError.
+ */
+export function isRetryableNetworkError(err: unknown): boolean {
+  return isRetryableNetworkErrorAtDepth(err, 0);
 }
 
 function waitForRetryDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
@@ -222,6 +265,18 @@ let onlineManagerBound = false;
 let wasOffline = false;
 let receivedLiveEvent = false;
 const reconnectListeners = new Set<() => void>();
+const networkStateListeners = new Set<(isOnline: boolean) => void>();
+
+export function isNetworkOnline(): boolean {
+  return onlineManager.isOnline();
+}
+
+export function subscribeNetworkState(cb: (isOnline: boolean) => void): () => void {
+  networkStateListeners.add(cb);
+  return () => {
+    networkStateListeners.delete(cb);
+  };
+}
 
 function applyNetInfoState(state: Partial<NetInfoState> | null | undefined, fromEvent: boolean): void {
   if (fromEvent) {
@@ -229,6 +284,14 @@ function applyNetInfoState(state: Partial<NetInfoState> | null | undefined, from
   }
   const isOnline = Boolean(state?.isConnected && state?.isInternetReachable !== false);
   onlineManager.setOnline(isOnline);
+
+  for (const listener of [...networkStateListeners]) {
+    try {
+      listener(isOnline);
+    } catch {
+      // Isolate subscriber errors from other network-state handlers.
+    }
+  }
 
   if (!isOnline) {
     wasOffline = true;

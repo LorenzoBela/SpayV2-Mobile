@@ -32,6 +32,28 @@ try { enableFreeze(true); } catch {}
 // Keep the native splash screen visible until the first frame is ready
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
+const APP_LAUNCH_START_MS = Date.now();
+let hasReportedColdStart = false;
+
+export function reportColdStartIfReady(
+  isInteractive: boolean,
+  cachedStartup: boolean,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!isInteractive || hasReportedColdStart) return null;
+  hasReportedColdStart = true;
+  const durationMs = Math.max(0, Math.round(nowMs - APP_LAUNCH_START_MS));
+  try {
+    posthog.capture('app_cold_start_ms', {
+      duration_ms: durationMs,
+      cached: cachedStartup,
+    });
+  } catch {
+    // Telemetry must never block startup or surface runtime errors.
+  }
+  return durationMs;
+}
+
 const OUTFIT_400 = require('@expo-google-fonts/outfit/400Regular/Outfit_400Regular.ttf');
 const OUTFIT_600 = require('@expo-google-fonts/outfit/600SemiBold/Outfit_600SemiBold.ttf');
 const OUTFIT_700 = require('@expo-google-fonts/outfit/700Bold/Outfit_700Bold.ttf');
@@ -133,6 +155,7 @@ export default function App() {
   });
   const [isSplashAnimationComplete, setIsSplashAnimationComplete] = useState(hasCachedStartup);
   const splashHiddenRef = useRef(false);
+  const rootLaidOutRef = useRef(false);
 
   // Start network monitoring and non-blocking OTA font fallback without gating first paint.
   useEffect(() => initNetworkMonitor(), []);
@@ -143,11 +166,21 @@ export default function App() {
     Font.loadAsync(FONT_ASSETS).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (rootLaidOutRef.current && isSplashAnimationComplete) {
+      reportColdStartIfReady(true, hasCachedStartup);
+    }
+  }, [hasCachedStartup, isSplashAnimationComplete]);
+
   const handleRootLayout = useCallback(() => {
+    rootLaidOutRef.current = true;
+    if (isSplashAnimationComplete) {
+      reportColdStartIfReady(true, hasCachedStartup);
+    }
     if (splashHiddenRef.current) return;
     splashHiddenRef.current = true;
     SplashScreen.hideAsync().catch(() => {});
-  }, []);
+  }, [hasCachedStartup, isSplashAnimationComplete]);
 
   return (
     <RootErrorBoundary>

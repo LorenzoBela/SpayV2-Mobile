@@ -5,6 +5,21 @@ import type { InternalAxiosRequestConfig, AxiosRequestConfig } from 'axios';
  */
 export const IDEMPOTENCY_HEADER = 'X-Idempotency-Key';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Returns true when `value` is a syntactically valid UUID string. */
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+/** Returns trimmed `value` when valid UUID, otherwise generates a new UUID v4. */
+export function ensureUuid(value?: unknown): string {
+  if (isValidUuid(value)) {
+    return value.trim();
+  }
+  return generateIdempotencyKey();
+}
+
 /**
  * Generates a unique UUID v4 string for idempotency keys.
  * Uses Web Crypto API when available, falling back to RFC4122 v4 generator.

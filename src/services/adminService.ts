@@ -4,9 +4,10 @@ import { supabase } from '../utils/supabase';
 import * as authProfileNamespace from '../utils/authProfile';
 import { getTrpcHeaders, trpcVanillaClient } from '../utils/trpc';
 import { posthog } from '../utils/posthog';
-import { generateIdempotencyKey } from '../core/network/idempotencyInterceptor';
+import { ensureUuid, generateIdempotencyKey } from '../core/network/idempotencyInterceptor';
+import { offlineQueue, type FlushQueueResult } from '../core/network/offlineQueue';
 import { SPLIT_READER_HEADERS } from '../utils/split-reader-contract';
-import { withDeadline } from '../utils/networkResilience';
+import { isNetworkOnline, subscribeNetworkState, withDeadline } from '../utils/networkResilience';
 import {
   fetchNotifications,
   markNotificationRead,
@@ -57,6 +58,68 @@ export function isUncertainResultError(err: unknown): err is UncertainResultErro
 
 const isWriteAdminAction = (action: string): boolean =>
   !READ_ONLY_ACTION_PREFIXES.some((prefix) => action.startsWith(prefix));
+
+export const SAFE_QUEUEABLE_WRITE_ACTIONS = new Set([
+  'mark-payment-paid',
+  'approve-payment-proof',
+  'reject-payment-proof',
+  'mark-participant-paid',
+  'revert-payment',
+  'schedule-order',
+  'edit-order',
+  'update-client',
+  'adjust-limit',
+  'adjust-global-limit',
+  'update-profile',
+  'update-setting',
+  'approve-buy-request',
+  'decline-buy-request',
+  'add-admin-expense',
+  'update-expense',
+  'update-cash-on-hand',
+  'pay-atome-installment',
+  'pay-spay-bill',
+  'update-bill-card-config',
+  'save-quick-shortcuts',
+  'create-ipon-goal',
+  'update-ipon-goal',
+  'deposit-to-ipon-goal',
+  'update-ipon-deposit',
+]);
+
+export function isQueueableAdminAction(action: string): boolean {
+  return isWriteAdminAction(action) && SAFE_QUEUEABLE_WRITE_ACTIONS.has(action);
+}
+
+function isNetworkUnreachableError(err: unknown, externalSignal?: AbortSignal): boolean {
+  if (externalSignal?.aborted || isTimeoutError(err, externalSignal)) return false;
+  if (!err || typeof err !== 'object') return false;
+  const record = err as Record<string, any>;
+  if (record.name === 'AbortError') return false;
+  const status =
+    record.data?.httpStatus ??
+    record.status ??
+    record.statusCode ??
+    record.response?.status ??
+    record.cause?.status;
+  if (typeof status === 'number' && status > 0) return false;
+  const trpcCode = record.data?.code ?? record.code;
+  if (typeof trpcCode === 'string' && trpcCode.length > 0) return false;
+  const msg = String(record.message || record.cause?.message || '').toLowerCase();
+  return (
+    msg.includes('network request failed') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network error') ||
+    msg.includes('offline') ||
+    msg.includes('econnrefused') ||
+    msg.includes('enotfound') ||
+    msg.includes('enetunreach') ||
+    msg.includes('ehostunreach') ||
+    msg.includes('err_network') ||
+    msg.includes('socket hang up')
+  );
+}
 
 function trackAdminWriteFailed(action: string, reason: string): void {
   try {
@@ -260,15 +323,36 @@ export const adminPaymentsQueryOptions = (
 export const callAdminApi = async (
   action: string,
   bodyData: any = {},
-  opts?: { signal?: AbortSignal; timeoutMs?: number },
+  opts?: { signal?: AbortSignal; timeoutMs?: number; skipOfflineQueue?: boolean; queueOffline?: boolean },
 ) => {
   const signal = opts?.signal;
   const restTimeoutMs = opts?.timeoutMs ?? ADMIN_REST_TIMEOUT_MS;
   const isWrite = isWriteAdminAction(action);
-  const callerOperationKey = typeof bodyData?.operationKey === 'string' ? bodyData.operationKey.trim() : '';
   const operationKey: string | undefined = isWrite
-    ? (callerOperationKey.length > 0 ? callerOperationKey : generateIdempotencyKey())
+    ? ensureUuid(bodyData?.operationKey)
     : undefined;
+  const canQueueOffline =
+    isWrite &&
+    opts?.queueOffline !== false &&
+    !opts?.skipOfflineQueue &&
+    isQueueableAdminAction(action);
+
+  const enqueueOfflineWrite = async (opKey: string) => {
+    const cleanBody = bodyData && typeof bodyData === 'object' ? { ...bodyData } : {};
+    delete cleanBody.operationKey;
+    const queuedItem = await offlineQueue.enqueueAdminAction(action, {
+      ...cleanBody,
+      operationKey: opKey,
+    });
+    return {
+      success: true,
+      queued: true,
+      offline: true,
+      operationKey: queuedItem.body.operationKey,
+      queueId: queuedItem.id,
+      message: 'Saved offline. Will sync automatically when back online.',
+    };
+  };
 
   if (signal?.aborted) {
     if (isWrite) trackAdminWriteFailed(action, 'aborted');
@@ -278,6 +362,10 @@ export const callAdminApi = async (
         typeof signal.reason === 'string' ? signal.reason : undefined,
       ),
     );
+  }
+
+  if (canQueueOffline && (!isNetworkOnline() || offlineQueue.getStatus().isOffline)) {
+    return enqueueOfflineWrite(operationKey!);
   }
 
   const executeAttempt = async () => {
@@ -403,6 +491,9 @@ export const callAdminApi = async (
         if (isWrite && isTimeoutError(error, signal)) {
           trackAdminWriteFailed(action, 'timeout');
           throw new UncertainResultError(action, operationKey, error?.message);
+        }
+        if (canQueueOffline && isNetworkUnreachableError(error, signal)) {
+          return enqueueOfflineWrite(operationKey!);
         }
         console.error(`[adminService] REST fallback error running action ${action}:`, error);
         return recordFailureCause(
@@ -565,6 +656,7 @@ export interface OptimisticMarkPaidOutcome {
   status: 'success' | 'uncertain' | 'error';
   title: string;
   message: string;
+  queued?: boolean;
 }
 
 export async function runOptimisticMarkPaidAction(opts: {
@@ -578,6 +670,14 @@ export async function runOptimisticMarkPaidAction(opts: {
   const rollback = await opts.applyOptimistic(opts.paymentId);
   try {
     const response = await callAdminApi(opts.action, { id: opts.paymentId });
+    if (response?.queued) {
+      return {
+        status: 'success',
+        queued: true,
+        title: 'Queued Offline',
+        message: 'Saved offline. Payment will sync automatically when connected.',
+      };
+    }
     if (response?.success) {
       await opts.invalidate();
       return { status: 'success', title: 'Success', message: opts.successMessage };
@@ -606,6 +706,70 @@ export async function runOptimisticMarkPaidAction(opts: {
       message: e?.message || 'Server did not respond.',
     };
   }
+}
+
+export async function flushOfflineAdminQueue(): Promise<FlushQueueResult> {
+  const result = await offlineQueue.flushQueue();
+  const surfacedDrops = result.droppedItems.filter(
+    (d) => d.reason !== 'capacity',
+  );
+
+  for (const dropped of surfacedDrops) {
+    if (dropped.action) {
+      trackAdminWriteFailed(dropped.action, `offline_${dropped.reason}`);
+    }
+    try {
+      DeviceEventEmitter.emit('offline-queue-dropped', dropped);
+    } catch {}
+  }
+
+  if (surfacedDrops.length > 0) {
+    const first = surfacedDrops[0];
+    const label = first.action ? first.action.replace(/-/g, ' ') : 'queued action';
+    const message =
+      surfacedDrops.length === 1
+        ? `Could not sync "${label}": ${first.error}`
+        : `${surfacedDrops.length} offline actions could not sync (first: ${label} — ${first.error}).`;
+    try {
+      DeviceEventEmitter.emit('SHOW_PREMIUM_ALERT', {
+        title: 'Offline Sync Needs Attention',
+        message,
+      });
+    } catch {}
+  }
+
+  if (result.success > 0) {
+    try {
+      const { queryClient } = await import('../utils/queryClient');
+      void queryClient.invalidateQueries({
+        predicate: (query) =>
+          Array.isArray(query.queryKey) &&
+          typeof query.queryKey[0] === 'string' &&
+          query.queryKey[0].startsWith('admin-'),
+      });
+    } catch {}
+  }
+
+  return result;
+}
+
+offlineQueue.setAdminExecutor((action, body) =>
+  callAdminApi(action, body, { skipOfflineQueue: true }),
+);
+offlineQueue.setFailureCauseResolver((payload) =>
+  payload && typeof payload === 'object' ? adminFailureCauses.get(payload) : undefined,
+);
+offlineQueue.setOfflineState(!isNetworkOnline());
+subscribeNetworkState((isOnline) => {
+  offlineQueue.setOfflineState(!isOnline);
+  if (isOnline && offlineQueue.getQueueSync().length > 0) {
+    void flushOfflineAdminQueue();
+  }
+});
+if (isNetworkOnline() && offlineQueue.getQueueSync().length > 0) {
+  queueMicrotask(() => {
+    void flushOfflineAdminQueue();
+  });
 }
 
 export const getExportLedgerCsv = async (
