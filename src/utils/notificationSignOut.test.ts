@@ -27,11 +27,11 @@ describe('authenticated logout device release', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it('releases both device stores before signing out globally', async () => {
+  it('releases both device stores before signing out this device only', async () => {
     expect(await signOutWithNotifications()).toEqual({ error: null });
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'DELETE', headers: { Authorization: 'Bearer verified-token' } });
     expect(mocks.filter).toHaveBeenCalledWith('user_id', ['auth-owner', 'linked-owner']);
-    expect(mocks.signOut).toHaveBeenCalledWith({ scope: 'global' });
+    expect(mocks.signOut).toHaveBeenCalledWith({ scope: 'local' });
     expect(fetchMock.mock.invocationCallOrder[0]).toBeLessThan(mocks.signOut.mock.invocationCallOrder[0]);
     expect(mocks.abort.mock.invocationCallOrder[0]).toBeLessThan(mocks.signOut.mock.invocationCallOrder[0]);
     expect(await pushRegistrationGate.run(async () => 'late write')).toBeNull();

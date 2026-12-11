@@ -275,7 +275,10 @@ describe('startup profile request coalescing', () => {
 
     expect(isDefinitiveAuthError({ code: 'invalid_grant', status: 400, message: 'Invalid Refresh Token' })).toBe(true);
     expect(isDefinitiveAuthError({ code: 'refresh_token_not_found', status: 400 })).toBe(true);
-    expect(isDefinitiveAuthError({ status: 401, message: 'Unauthorized' })).toBe(true);
+    expect(isDefinitiveAuthError({ code: 'session_not_found', status: 403 })).toBe(true);
+    expect(isDefinitiveAuthError({ status: 401, message: 'Unauthorized' })).toBe(false);
+    expect(isDefinitiveAuthError({ status: 400, message: 'Bad Request' })).toBe(false);
+    expect(isDefinitiveAuthError({ status: 403, message: 'Forbidden' })).toBe(false);
   });
 
   it('runs id and email profile fallbacks in parallel when the linked-profile RPC is unavailable', async () => {

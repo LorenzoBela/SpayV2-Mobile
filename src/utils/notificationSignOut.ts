@@ -31,7 +31,7 @@ export function signOutWithNotifications(): Promise<{ error: Error | null }> {
           if (local.error) throw local.error;
         } finally { clearTimeout(timer); }
       }
-      const result = await supabase.auth.signOut({ scope: 'global' });
+      const result = await supabase.auth.signOut({ scope: 'local' });
       if (result.error) throw result.error;
       pushRegistrationGate.finishSignOut();
       return { error: null };

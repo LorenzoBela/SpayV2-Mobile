@@ -246,7 +246,8 @@ export function isDefinitiveAuthError(err: unknown): boolean {
     return true;
   }
 
-  return status === 400 || status === 401 || status === 403;
+  // A bare 400/401/403 is not proof the session is gone (e.g. a concurrent refresh); keep the session.
+  return false;
 }
 
 export type BackgroundSessionRefreshResult =
