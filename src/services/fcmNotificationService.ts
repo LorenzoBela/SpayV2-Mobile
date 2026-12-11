@@ -11,6 +11,7 @@ import { buildDisplayNotificationInput } from './fcmNotificationServiceConfig';
 import { currentNotificationOwner, ensureTrayNotificationPermissions, flushNotificationReceipts, reportNotificationReceipt, setupAndroidNotificationChannels, syncNotificationBadge } from './notificationService';
 import { notificationRuntime, presentNotificationOnce } from './notificationRuntime';
 import { notificationPresentation } from './notificationRuntimeState';
+import { isSilentWidgetRefresh, refreshWidgetForPush } from '../widgets/widgetPush';
 
 export async function setupNotifeeChannels() {
   if (Platform.OS !== 'android') return;
@@ -148,6 +149,7 @@ export async function incrementAppBadge() {
 
 export async function displayFcmRemoteMessage(remoteMessage: FirebaseMessagingTypes.RemoteMessage) {
   try {
+    if (isSilentWidgetRefresh(remoteMessage.data)) return;
     // Data-only FCM: title/body are in remoteMessage.data, not remoteMessage.notification
     const input = buildDisplayNotificationInput(remoteMessage);
     if (!input) return;
@@ -361,7 +363,11 @@ export function subscribeToFcmTokenRefresh(userId: string) {
 }
 
 export function subscribeToForegroundFcmMessages() {
-  return messaging().onMessage(async (remoteMessage) => {
-    await displayFcmRemoteMessage(remoteMessage);
-  });
+  return messaging().onMessage(handleFcmRemoteMessage);
+}
+
+export async function handleFcmRemoteMessage(remoteMessage: FirebaseMessagingTypes.RemoteMessage) {
+  // Show the tray notification first: Android gives data-message handlers a short window.
+  if (!isSilentWidgetRefresh(remoteMessage.data)) await displayFcmRemoteMessage(remoteMessage);
+  await refreshWidgetForPush(remoteMessage.data);
 }

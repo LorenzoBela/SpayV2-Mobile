@@ -1,28 +1,19 @@
 package com.cerberuzz91141.mobile
 
-import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
-import android.net.Uri
 import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class NootAiWidgetProvider : AppWidgetProvider() {
-
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action == Intent.ACTION_USER_PRESENT) {
-            val appWidgetManager = AppWidgetManager.getInstance(context)
-            val thisAppWidgetComponentName = ComponentName(context.packageName, javaClass.name)
-            val appWidgetIds = appWidgetManager.getAppWidgetIds(thisAppWidgetComponentName)
-            onUpdate(context, appWidgetManager, appWidgetIds)
-        }
-    }
+    override fun onEnabled(context: Context) = WidgetTickWorker.reconcile(context)
+    override fun onDisabled(context: Context) = WidgetTickWorker.reconcile(context)
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         val prefs: SharedPreferences = context.getSharedPreferences("spay_widget_prefs", Context.MODE_PRIVATE)
@@ -32,17 +23,7 @@ class NootAiWidgetProvider : AppWidgetProvider() {
             val views = RemoteViews(context.packageName, R.layout.widget_noot_ai)
 
             // Setup deep link to Copilot chat screen / App Launch
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                data = Uri.parse("exp+mobile://copilot")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            } ?: Intent(Intent.ACTION_VIEW, Uri.parse("exp+mobile://copilot")).apply {
-                setPackage(context.packageName)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val launchPI = PendingIntent.getActivity(
-                context, appWidgetId, launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val launchPI = WidgetIntents.open(context, appWidgetId, "copilot")
             views.setOnClickPendingIntent(R.id.widget_root, launchPI)
             views.setOnClickPendingIntent(R.id.txt_noot_message, launchPI)
             views.setOnClickPendingIntent(R.id.img_noot_avatar, launchPI)
@@ -61,12 +42,7 @@ class NootAiWidgetProvider : AppWidgetProvider() {
                     if (!isLoggedIn) {
                         views.setTextViewText(R.id.txt_noot_message, "Please log in to chat with Noot AI.")
                     } else {
-                        val nootPrompt = root.optString("nootPrompt", "").trim()
-                        if (nootPrompt.isEmpty()) {
-                            views.setTextViewText(R.id.txt_noot_message, "No active alerts. Have a great day!")
-                        } else {
-                            views.setTextViewText(R.id.txt_noot_message, nootPrompt)
-                        }
+                        views.setTextViewText(R.id.txt_noot_message, prompt(root, isOffline))
                     }
                 } catch (e: Exception) {
                     views.setTextViewText(R.id.txt_noot_message, "Secure & Smart Payments")
@@ -75,5 +51,23 @@ class NootAiWidgetProvider : AppWidgetProvider() {
 
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }
+    }
+
+    private fun prompt(root: JSONObject, isOffline: Boolean): String {
+        val cycles = root.optJSONArray("billingCycles") ?: return "No active alerts. Have a great day!"
+        if (isOffline) return "Offline: Showing cached balances. Check internet connection."
+
+        val dueAt = cycles.optJSONObject(0)?.optLong("targetTimestamp", 0L) ?: 0L
+        if (dueAt > 0L && dueAt < System.currentTimeMillis()) {
+            return "Overdue Alert! Settle your outstanding bills to avoid score drops."
+        }
+        if (root.optDouble("availableCredit", 0.0) < root.optDouble("baselineLimit", 0.0) * 0.15) {
+            return "Limit Alert: Available credit is low. Manage budgets to stay safe!"
+        }
+        if (dueAt > 0L) {
+            val month = SimpleDateFormat("MMMM yyyy", Locale.US).format(Date(dueAt))
+            return "Reminder: Next bill is due in $month. Tap here to pay now!"
+        }
+        return root.optString("nootPrompt", "").trim().ifEmpty { "All accounts caught up. Have an amazing day!" }
     }
 }

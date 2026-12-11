@@ -8,25 +8,34 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
-import android.net.Uri
 import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class ClientCountdownWidgetProvider : AppWidgetProvider() {
+    override fun onEnabled(context: Context) = WidgetTickWorker.reconcile(context)
+    override fun onDisabled(context: Context) = WidgetTickWorker.reconcile(context)
 
     companion object {
         const val ACTION_NEXT_MONTH = "com.cerberuzz91141.mobile.ACTION_NEXT_MONTH"
         const val ACTION_PREV_MONTH = "com.cerberuzz91141.mobile.ACTION_PREV_MONTH"
     }
 
+    private fun monthKey(appWidgetId: Int) = "client_selected_month_index_$appWidgetId"
+
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         val action = intent.action
         if (action == ACTION_NEXT_MONTH || action == ACTION_PREV_MONTH) {
+            val appWidgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
+            val appWidgetManager = AppWidgetManager.getInstance(context)
+            val provider = ComponentName(context, javaClass)
+            if (appWidgetId !in appWidgetManager.getAppWidgetIds(provider)) return
             val prefs = context.getSharedPreferences("spay_widget_prefs", Context.MODE_PRIVATE)
             val dataStr = prefs.getString("spay_widget_data", "") ?: ""
             
@@ -43,28 +52,19 @@ class ClientCountdownWidgetProvider : AppWidgetProvider() {
                 }
             }
 
-            var currentIndex = prefs.getInt("client_selected_month_index", 0)
-            if (action == ACTION_NEXT_MONTH) {
-                if (currentIndex < maxIndex) {
-                    currentIndex++
-                }
-            } else {
-                if (currentIndex > 0) {
-                    currentIndex--
-                }
-            }
-            prefs.edit().putInt("client_selected_month_index", currentIndex).apply()
-
-            val appWidgetManager = AppWidgetManager.getInstance(context)
-            val thisAppWidgetComponentName = ComponentName(context.packageName, javaClass.name)
-            val appWidgetIds = appWidgetManager.getAppWidgetIds(thisAppWidgetComponentName)
-            onUpdate(context, appWidgetManager, appWidgetIds)
-        } else if (action == Intent.ACTION_USER_PRESENT) {
-            val appWidgetManager = AppWidgetManager.getInstance(context)
-            val thisAppWidgetComponentName = ComponentName(context.packageName, javaClass.name)
-            val appWidgetIds = appWidgetManager.getAppWidgetIds(thisAppWidgetComponentName)
-            onUpdate(context, appWidgetManager, appWidgetIds)
+            val key = monthKey(appWidgetId)
+            val current = prefs.getInt(key, 0).coerceIn(0, maxIndex.coerceAtLeast(0))
+            val step = if (action == ACTION_NEXT_MONTH) 1 else -1
+            val selected = (current + step).coerceIn(0, maxIndex.coerceAtLeast(0))
+            prefs.edit().putInt(key, selected).apply()
+            onUpdate(context, appWidgetManager, intArrayOf(appWidgetId))
         }
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        val editor = context.getSharedPreferences("spay_widget_prefs", Context.MODE_PRIVATE).edit()
+        appWidgetIds.forEach { editor.remove(monthKey(it)) }
+        editor.apply()
     }
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
@@ -74,28 +74,30 @@ class ClientCountdownWidgetProvider : AppWidgetProvider() {
     fun updateWidget(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         val prefs: SharedPreferences = context.getSharedPreferences("spay_widget_prefs", Context.MODE_PRIVATE)
         val dataStr = prefs.getString("spay_widget_data", "") ?: ""
-        val selectedMonthIndex = prefs.getInt("client_selected_month_index", 0)
         
         val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val isLocked = keyguardManager?.isKeyguardLocked ?: false
 
         for (appWidgetId in appWidgetIds) {
+            val selectedMonthIndex = prefs.getInt(monthKey(appWidgetId), 0)
             val views = RemoteViews(context.packageName, R.layout.widget_client_countdown)
 
             // Setup Navigation Intent Broadcasts
             val prevIntent = Intent(context, ClientCountdownWidgetProvider::class.java).apply {
                 action = ACTION_PREV_MONTH
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
             }
             val nextIntent = Intent(context, ClientCountdownWidgetProvider::class.java).apply {
                 action = ACTION_NEXT_MONTH
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
             }
             
             val prevPI = PendingIntent.getBroadcast(
-                context, 0, prevIntent,
+                context, appWidgetId * 10 + 2, prevIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val nextPI = PendingIntent.getBroadcast(
-                context, 1, nextIntent,
+                context, appWidgetId * 10 + 3, nextIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             
@@ -103,17 +105,7 @@ class ClientCountdownWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.btn_next_month, nextPI)
 
             // Deep Link intent for "Pay Now" / App Launch
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                data = Uri.parse("exp+mobile://payments")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            } ?: Intent(Intent.ACTION_VIEW, Uri.parse("exp+mobile://payments")).apply {
-                setPackage(context.packageName)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val launchPI = PendingIntent.getActivity(
-                context, appWidgetId, launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val launchPI = WidgetIntents.open(context, appWidgetId, "payments")
             views.setOnClickPendingIntent(R.id.widget_root, launchPI)
             views.setOnClickPendingIntent(R.id.btn_pay_now, launchPI)
             views.setOnClickPendingIntent(R.id.txt_clock_status, launchPI)
@@ -136,12 +128,16 @@ class ClientCountdownWidgetProvider : AppWidgetProvider() {
                         if (cycles == null || cycles.length() == 0) {
                             renderAllCaughtUp(views, launchPI)
                         } else {
-                            val idx = if (selectedMonthIndex >= cycles.length()) cycles.length() - 1 else selectedMonthIndex
+                            val idx = selectedMonthIndex.coerceIn(0, cycles.length() - 1)
                             val cycle = cycles.getJSONObject(idx)
 
-                            val monthName = cycle.optString("monthName", "Billing Cycle")
                             val amountDue = cycle.optDouble("amountDue", 0.0)
                             val targetTimestamp = cycle.optLong("targetTimestamp", 0L)
+                            val monthName = if (targetTimestamp > 0L) {
+                                SimpleDateFormat("MMMM yyyy", Locale.US).format(Date(targetTimestamp))
+                            } else {
+                                cycle.optString("monthName", "Billing Cycle")
+                            }
 
                             var days = 0
                             var hours = 0

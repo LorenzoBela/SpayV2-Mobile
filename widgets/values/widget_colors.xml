@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_glass_bg">#E6FFFFFF</color>
+    <color name="widget_glass_stroke">#1F000000</color>
+    <color name="widget_specular_start">#66FFFFFF</color>
+    <color name="widget_text_primary">#0F172A</color>
+    <color name="widget_text_secondary">#64748B</color>
+    <color name="widget_text_tertiary">#94A3B8</color>
+    <color name="widget_item_bg">#0A000000</color>
+    <color name="widget_item_stroke">#14000000</color>
+    <color name="widget_brand_accent">#EE4D2D</color>
+    <color name="widget_status_verified">#10B981</color>
+    <color name="widget_status_pending">#F59E0B</color>
+    <color name="widget_status_overdue">#EF4444</color>
+    <color name="widget_divider">#1A000000</color>
+    <color name="widget_progress_track">#1A000000</color>
+</resources>

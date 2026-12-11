@@ -81,7 +81,7 @@ describe('split reader transport integration', () => {
     state.from.mockImplementation(() => {
       const response = { data: [], error: null };
       const query: any = { then: (resolve: any) => Promise.resolve(response).then(resolve) };
-      for (const method of ['select', 'eq', 'in', 'order', 'limit', 'abortSignal']) query[method] = () => query;
+      for (const method of ['select', 'eq', 'in', 'is', 'order', 'limit', 'abortSignal']) query[method] = () => query;
       return query;
     });
   });

@@ -1,6 +1,5 @@
 package com.cerberuzz91141.mobile
 
-import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
@@ -12,15 +11,8 @@ import android.widget.RemoteViews
 import org.json.JSONObject
 
 class AdminAuditWidgetProvider : AppWidgetProvider() {
-
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action == Intent.ACTION_USER_PRESENT) {
-            val appWidgetManager = AppWidgetManager.getInstance(context)
-            val ids = appWidgetManager.getAppWidgetIds(android.content.ComponentName(context, javaClass))
-            onUpdate(context, appWidgetManager, ids)
-        }
-    }
+    override fun onEnabled(context: Context) = WidgetTickWorker.reconcile(context)
+    override fun onDisabled(context: Context) = WidgetTickWorker.reconcile(context)
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         updateWidget(context, appWidgetManager, appWidgetIds)
@@ -41,30 +33,11 @@ class AdminAuditWidgetProvider : AppWidgetProvider() {
             views.setRemoteAdapter(R.id.widget_list_view, serviceIntent)
             views.setEmptyView(R.id.widget_list_view, R.id.txt_empty_state)
 
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                data = Uri.parse("exp+mobile://admin")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            } ?: Intent(Intent.ACTION_VIEW, Uri.parse("exp+mobile://admin")).apply {
-                setPackage(context.packageName)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val launchPI = PendingIntent.getActivity(
-                context, appWidgetId, launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val launchPI = WidgetIntents.open(context, appWidgetId, "admin")
             views.setOnClickPendingIntent(R.id.widget_root, launchPI)
             views.setOnClickPendingIntent(R.id.txt_empty_state, launchPI)
 
-            val clickIntent = Intent(Intent.ACTION_VIEW).apply {
-                data = Uri.parse("exp+mobile://admin")
-                setPackage(context.packageName)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val clickPI = PendingIntent.getActivity(
-                context, appWidgetId + 1000, clickIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            )
-            views.setPendingIntentTemplate(R.id.widget_list_view, clickPI)
+            views.setPendingIntentTemplate(R.id.widget_list_view, WidgetIntents.collection(context, appWidgetId))
 
             if (dataStr.isNotEmpty()) {
                 try {

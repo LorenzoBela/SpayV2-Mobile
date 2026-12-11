@@ -4,12 +4,17 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.text.format.DateUtils
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
 
 class SpayListWidgetService : RemoteViewsService() {
     override fun onGetViewFactory(intent: Intent): RemoteViewsFactory {
@@ -98,7 +103,9 @@ class SpayListRemoteViewsFactory(
     private fun createTransactionRow(item: JSONObject): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.item_widget_transaction_row)
         val desc = item.optString("desc", "Repayment")
-        val date = item.optString("date", "--/--")
+        val timestamp = item.optLong("at", Long.MIN_VALUE)
+        val date = if (timestamp == Long.MIN_VALUE) item.optString("date", "--/--")
+            else SimpleDateFormat("MMM dd", Locale.US).format(Date(timestamp))
         val amount = item.optDouble("amount", 0.0)
         val status = item.optString("status", "Verified")
 
@@ -118,18 +125,24 @@ class SpayListRemoteViewsFactory(
             views.setTextViewText(R.id.txt_item_amount, String.format(Locale.US, "₱%,.2f", amount))
         }
 
-        // Fill-in Intent for deep-linking item taps
-        val fillInIntent = Intent()
-        views.setOnClickFillInIntent(R.id.txt_item_desc, fillInIntent)
+        views.setOnClickFillInIntent(R.id.widget_item_root, orderLink(item, "transactions"))
         return views
     }
 
     private fun createUpcomingRow(item: JSONObject): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.item_widget_upcoming_row)
         val desc = item.optString("desc", "Installment Payment")
-        val dueInfo = item.optString("dueInfo", "Due soon")
         val amount = item.optDouble("amount", 0.0)
-        val isOverdue = item.optBoolean("isOverdue", false)
+        val dueAt = item.optLong("dueAt", Long.MIN_VALUE)
+        val remaining = if (dueAt == Long.MIN_VALUE) null else dueAt - System.currentTimeMillis()
+        val isOverdue = remaining?.let { it < 0 } ?: item.optBoolean("isOverdue", false)
+        val dueInfo = if (remaining == null) {
+            item.optString("dueInfo", "Due soon")
+        } else {
+            val days = ceil(abs(remaining.toDouble()) / DateUtils.DAY_IN_MILLIS).toLong()
+            val unit = if (days == 1L) "day" else "days"
+            if (isOverdue) "Overdue by $days $unit" else "Due in $days $unit"
+        }
 
         views.setTextViewText(R.id.txt_item_desc, desc)
         views.setTextViewText(R.id.txt_item_due_info, dueInfo)
@@ -146,8 +159,7 @@ class SpayListRemoteViewsFactory(
             views.setTextViewText(R.id.txt_item_amount, String.format(Locale.US, "₱%,.2f", amount))
         }
 
-        val fillInIntent = Intent()
-        views.setOnClickFillInIntent(R.id.txt_item_desc, fillInIntent)
+        views.setOnClickFillInIntent(R.id.widget_item_root, orderLink(item, "payments"))
         return views
     }
 
@@ -155,9 +167,7 @@ class SpayListRemoteViewsFactory(
         val views = RemoteViews(context.packageName, R.layout.item_widget_inbox_row)
         val title = item.optString("title", "Notification")
         val body = item.optString("body", "")
-        val time = item.optString("time", "")
-
-        views.setTextViewText(R.id.txt_item_time, time)
+        views.setTextViewText(R.id.txt_item_time, relativeTimestamp(item))
 
         if (isLocked) {
             views.setTextViewText(R.id.txt_item_title, "Notification")
@@ -167,21 +177,17 @@ class SpayListRemoteViewsFactory(
             views.setTextViewText(R.id.txt_item_body, body)
         }
 
-        val fillInIntent = Intent()
-        views.setOnClickFillInIntent(R.id.txt_item_title, fillInIntent)
+        views.setOnClickFillInIntent(R.id.widget_item_root, WidgetIntents.row("notifications"))
         return views
     }
 
     private fun createAuditRow(item: JSONObject): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.item_widget_audit_row)
         val message = item.optString("message", "Activity logged")
-        val time = item.optString("time", "")
-
-        views.setTextViewText(R.id.txt_item_time, time)
+        views.setTextViewText(R.id.txt_item_time, relativeTimestamp(item))
         views.setTextViewText(R.id.txt_item_message, message)
 
-        val fillInIntent = Intent()
-        views.setOnClickFillInIntent(R.id.txt_item_message, fillInIntent)
+        views.setOnClickFillInIntent(R.id.widget_item_root, WidgetIntents.row("admin"))
         return views
     }
 
@@ -200,9 +206,22 @@ class SpayListRemoteViewsFactory(
             else -> views.setImageViewResource(R.id.img_priority_dot, R.drawable.priority_dot_amber)
         }
 
-        val fillInIntent = Intent()
-        views.setOnClickFillInIntent(R.id.txt_item_title, fillInIntent)
+        views.setOnClickFillInIntent(R.id.widget_item_root, WidgetIntents.row("admin/reminders"))
         return views
+    }
+
+    private fun orderLink(item: JSONObject, fallback: String): Intent {
+        val orderId = item.optString("orderId", "")
+        if (orderId.isEmpty()) return WidgetIntents.row(fallback)
+        val paymentId = item.optString("paymentId", "")
+        val path = "order/${android.net.Uri.encode(orderId)}"
+        return WidgetIntents.row(if (paymentId.isEmpty()) path else "$path/payment/${android.net.Uri.encode(paymentId)}")
+    }
+
+    private fun relativeTimestamp(item: JSONObject): CharSequence {
+        val timestamp = item.optLong("at", Long.MIN_VALUE)
+        if (timestamp == Long.MIN_VALUE) return item.optString("time", "")
+        return DateUtils.getRelativeTimeSpanString(timestamp, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
     }
 
     override fun getLoadingView(): RemoteViews? = null

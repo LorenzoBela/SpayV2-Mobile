@@ -42,7 +42,7 @@ import {
   verifyStoredSessionInBackground,
 } from '../utils/authProfile';
 import { isRetryableNetworkError, retryWithJitter, subscribeReconnect } from '../utils/networkResilience';
-import { syncWidgetData } from '../utils/widgetSync';
+import { clearWidgetData, syncWidgetData } from '../utils/widgetSync';
 import { useImpersonation } from '../context/ImpersonationContext';
 import { DynamicIslandProvider } from '../context/DynamicIslandContext';
 import FloatingDynamicIsland from '../components/FloatingDynamicIsland';
@@ -60,6 +60,7 @@ import {
 } from '../services/notificationService';
 import { notificationRuntime, queueNotificationAction, subscribeToPendingNotificationAction } from '../services/notificationRuntime';
 import { notificationDestination, validNotificationUuid } from '../services/notificationRuntimeState';
+import { parseWidgetLink, widgetLinkRole } from './widgetLinking';
 import SamsungBatteryOptimizationModal from '../components/SamsungBatteryOptimizationModal';
 import {
   registerForFcmNotifications,
@@ -165,6 +166,7 @@ export default function AppNavigator() {
   const [notificationActionVersion, setNotificationActionVersion] = useState(0);
   const [deepLinkVersion, setDeepLinkVersion] = useState(0);
   const pendingShopeeDeepLinkRef = useRef<{ url: string; title?: string } | null>(null);
+  const pendingWidgetLinkRef = useRef<{ destination: NonNullable<ReturnType<typeof parseWidgetLink>>; ownerId?: string } | null>(null);
   const processingNotification = useRef(false);
 
   const effectiveUserId = isImpersonating && impersonatedUser?.id ? impersonatedUser.id : linkedProfileId;
@@ -277,6 +279,7 @@ export default function AppNavigator() {
 
     if (result.status === 'signed_out') {
       if (!expectedUserId || sessionRef.current?.user?.id === expectedUserId) {
+        clearWidgetData();
         needsBackgroundSessionRefreshRef.current = false;
         setSession(null);
       }
@@ -284,6 +287,7 @@ export default function AppNavigator() {
     }
 
     if (result.status === 'auth_failed') {
+      clearWidgetData();
       needsBackgroundSessionRefreshRef.current = false;
       console.warn('[AppNavigator] Definitive auth failure during background refresh, signing out:', result.error);
       profileRequestVersion.current += 1;
@@ -352,6 +356,15 @@ export default function AppNavigator() {
     void loadInitialSession();
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      const previousUserId = sessionRef.current?.user.id;
+      if (
+        event === 'SIGNED_OUT' ||
+        (event === 'INITIAL_SESSION' && !nextSession) ||
+        (event === 'SIGNED_IN' && !previousUserId) ||
+        (previousUserId && previousUserId !== nextSession?.user.id)
+      ) {
+        clearWidgetData();
+      }
       sessionAbortRef.current?.abort();
       backgroundRefreshAbortRef.current?.abort();
       needsBackgroundSessionRefreshRef.current = false;
@@ -372,6 +385,7 @@ export default function AppNavigator() {
         });
       }
       if (event === 'SIGNED_OUT') {
+        if (pendingWidgetLinkRef.current?.ownerId) pendingWidgetLinkRef.current = null;
         setSignedInInteractively(false);
         profileRequestVersion.current += 1;
         profileAbortRef.current?.abort();
@@ -387,7 +401,6 @@ export default function AppNavigator() {
         setUserRole(null);
         setActiveRole(null);
         setLinkedProfileId(null);
-        void syncWidgetData(true);
       }
     });
 
@@ -850,8 +863,27 @@ export default function AppNavigator() {
       }
     });
 
+    return () => {
+      isMounted = false;
+      nativeFcmRegisteredRef.current = false;
+      cancelFcmDeferred();
+      unsubscribeFcmTokenRefresh?.();
+      unsubscribeForegroundFcm();
+      unsubscribeRealtime();
+      receivedSubscription.remove();
+      appStateSubscription.remove();
+    };
+  }, [linkedProfileId, profileLoading, session?.user?.id]);
+
+  useEffect(() => {
     const handleDeepLink = (url: string | null) => {
       if (!url) return;
+      const widgetDestination = parseWidgetLink(url);
+      if (widgetDestination) {
+        pendingWidgetLinkRef.current = { destination: widgetDestination, ownerId: sessionRef.current?.user.id };
+        setDeepLinkVersion((v) => v + 1);
+        return;
+      }
       try {
         let textToParse = url;
         if (url.includes('shared_text=')) {
@@ -882,23 +914,21 @@ export default function AppNavigator() {
       }
     };
 
-    void Linking.getInitialURL().then(handleDeepLink);
+    let active = true;
+    let receivedLiveLink = false;
     const linkingSubscription = Linking.addEventListener('url', (event) => {
+      receivedLiveLink = true;
       handleDeepLink(event.url);
     });
+    void Linking.getInitialURL().then((url) => {
+      if (active && !receivedLiveLink) handleDeepLink(url);
+    }).catch(() => undefined);
 
     return () => {
-      isMounted = false;
-      nativeFcmRegisteredRef.current = false;
-      cancelFcmDeferred();
-      unsubscribeFcmTokenRefresh?.();
-      unsubscribeForegroundFcm();
-      unsubscribeRealtime();
-      receivedSubscription.remove();
-      appStateSubscription.remove();
+      active = false;
       linkingSubscription.remove();
     };
-  }, [linkedProfileId, profileLoading, session?.user?.id]);
+  }, []);
 
   const [showOverlay, setShowOverlay] = useState(true);
   const overlayOpacity = useRef(new Animated.Value(1)).current;
@@ -908,6 +938,33 @@ export default function AppNavigator() {
     Boolean(sessionError) ||
     (Boolean(session) && (userRole === null || profileLoading)) ||
     Boolean(profileError);
+
+  useEffect(() => {
+    const pending = pendingWidgetLinkRef.current;
+    if (!pending || isActuallyLoading || hasCompletedOnboarding !== true || !session || !linkedProfileId || !userRole || isImpersonating) return;
+    if (pending.ownerId && pending.ownerId !== session.user.id) {
+      pendingWidgetLinkRef.current = null;
+      return;
+    }
+    pending.ownerId ??= session.user.id;
+    if (userRole !== 'ADMIN' && verificationStatus !== 'VERIFIED') return;
+    const role = widgetLinkRole(pending.destination, userRole, verificationStatus);
+    if (!role) {
+      pendingWidgetLinkRef.current = null;
+      return;
+    }
+    if (activeRole !== role) {
+      setActiveRole(role);
+      return;
+    }
+    const { destination } = pending;
+    if (!navigationRef.current?.isReady() || !navigationRef.current.getRootState()?.routeNames.includes(destination.root)) return;
+    pendingWidgetLinkRef.current = null;
+    navigationRef.current.navigate(destination.root, {
+      screen: destination.screen,
+      params: 'params' in destination ? destination.params : undefined,
+    });
+  }, [isActuallyLoading, hasCompletedOnboarding, session, linkedProfileId, userRole, verificationStatus, isImpersonating, activeRole, deepLinkVersion]);
 
   useEffect(() => {
     if (

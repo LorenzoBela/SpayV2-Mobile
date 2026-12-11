@@ -1,12 +1,9 @@
 package com.cerberuzz91141.mobile
 
-import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
-import android.net.Uri
 import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
@@ -14,6 +11,8 @@ import org.json.JSONObject
 import java.util.Locale
 
 class AdminCountdownWidgetProvider : AppWidgetProvider() {
+    override fun onEnabled(context: Context) = WidgetTickWorker.reconcile(context)
+    override fun onDisabled(context: Context) = WidgetTickWorker.reconcile(context)
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         updateWidget(context, appWidgetManager, appWidgetIds)
@@ -26,17 +25,7 @@ class AdminCountdownWidgetProvider : AppWidgetProvider() {
         for (appWidgetId in appWidgetIds) {
             val views = RemoteViews(context.packageName, R.layout.widget_admin_countdown)
 
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                data = Uri.parse("exp+mobile://admin")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            } ?: Intent(Intent.ACTION_VIEW, Uri.parse("exp+mobile://admin")).apply {
-                setPackage(context.packageName)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val launchPI = PendingIntent.getActivity(
-                context, appWidgetId, launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val launchPI = WidgetIntents.open(context, appWidgetId, "admin")
             views.setOnClickPendingIntent(R.id.widget_root, launchPI)
 
             if (dataStr.isEmpty()) {

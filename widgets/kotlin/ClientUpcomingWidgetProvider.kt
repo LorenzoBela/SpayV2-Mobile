@@ -8,19 +8,14 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.view.View
+import android.text.format.DateFormat
 import android.widget.RemoteViews
 import org.json.JSONObject
+import java.util.Date
 
 class ClientUpcomingWidgetProvider : AppWidgetProvider() {
-
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action == Intent.ACTION_USER_PRESENT) {
-            val appWidgetManager = AppWidgetManager.getInstance(context)
-            val ids = appWidgetManager.getAppWidgetIds(android.content.ComponentName(context, javaClass))
-            onUpdate(context, appWidgetManager, ids)
-        }
-    }
+    override fun onEnabled(context: Context) = WidgetTickWorker.reconcile(context)
+    override fun onDisabled(context: Context) = WidgetTickWorker.reconcile(context)
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         updateWidget(context, appWidgetManager, appWidgetIds)
@@ -41,36 +36,35 @@ class ClientUpcomingWidgetProvider : AppWidgetProvider() {
             views.setRemoteAdapter(R.id.widget_list_view, serviceIntent)
             views.setEmptyView(R.id.widget_list_view, R.id.txt_empty_state)
 
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                data = Uri.parse("exp+mobile://payments")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            } ?: Intent(Intent.ACTION_VIEW, Uri.parse("exp+mobile://payments")).apply {
-                setPackage(context.packageName)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val launchPI = PendingIntent.getActivity(
-                context, appWidgetId, launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val launchPI = WidgetIntents.open(context, appWidgetId, "payments")
             views.setOnClickPendingIntent(R.id.widget_root, launchPI)
             views.setOnClickPendingIntent(R.id.txt_empty_state, launchPI)
 
-            val clickIntent = Intent(Intent.ACTION_VIEW).apply {
-                data = Uri.parse("exp+mobile://payments")
-                setPackage(context.packageName)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val clickPI = PendingIntent.getActivity(
-                context, appWidgetId + 1000, clickIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            val refresh = PendingIntent.getBroadcast(
+                context, appWidgetId * 10 + 4, Intent(context, WidgetRefreshReceiver::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            views.setPendingIntentTemplate(R.id.widget_list_view, clickPI)
+            views.setOnClickPendingIntent(R.id.widget_refresh_status, refresh)
+            views.setTextViewText(R.id.widget_refresh_status, "Refresh")
+
+            views.setPendingIntentTemplate(R.id.widget_list_view, WidgetIntents.collection(context, appWidgetId))
 
             if (dataStr.isNotEmpty()) {
                 try {
                     val root = JSONObject(dataStr)
                     val isOffline = root.optBoolean("isOffline", false)
                     views.setViewVisibility(R.id.offline_dot, if (isOffline) View.VISIBLE else View.GONE)
+                    val ts = root.optLong("ts")
+                    val status = when {
+                        root.optJSONObject("error") != null -> "Couldn't update · Refresh"
+                        ts <= 0 -> "Refresh"
+                        else -> {
+                            val time = DateFormat.getTimeFormat(context).format(Date(ts))
+                            val prefix = if (System.currentTimeMillis() - ts >= 7_200_000L) "Stale · " else ""
+                            "${prefix}Updated $time · Refresh"
+                        }
+                    }
+                    views.setTextViewText(R.id.widget_refresh_status, status)
                 } catch (e: Exception) {
                     views.setViewVisibility(R.id.offline_dot, View.GONE)
                 }

@@ -1,11 +1,15 @@
 import { registerRootComponent } from 'expo';
+import { AppRegistry } from 'react-native';
 import messaging from '@react-native-firebase/messaging';
 import notifee, { EventType } from '@notifee/react-native';
 
 import App from './App';
-import { displayFcmRemoteMessage, setupNotifeeChannels } from './src/services/fcmNotificationService';
+import { handleFcmRemoteMessage, setupNotifeeChannels } from './src/services/fcmNotificationService';
 import { markOwnedTrayNotificationRead, setupAndroidNotificationChannels } from './src/services/notificationService';
 import { notificationRuntime, queueNotificationAction } from './src/services/notificationRuntime';
+import { syncWidgetData } from './src/utils/widgetSync';
+
+AppRegistry.registerHeadlessTask('SpayWidgetRefresh', () => async () => { await syncWidgetData(true); });
 
 void setupAndroidNotificationChannels();
 void setupNotifeeChannels();
@@ -36,7 +40,7 @@ notifee.onBackgroundEvent(async ({ type, detail }) => {
 messaging().setBackgroundMessageHandler(async (remoteMessage) => {
   try {
     if (!remoteMessage) return;
-    await displayFcmRemoteMessage(remoteMessage);
+    await handleFcmRemoteMessage(remoteMessage);
   } catch (err) {
     console.warn('[FCM] Background message handler handled error:', err);
   }
