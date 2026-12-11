@@ -112,6 +112,31 @@ module.exports = function withSpayWidgets(config) {
       const destination = dir.name === 'kotlin' ? kotlin : path.join(main, 'res', dir.name);
       await fs.cp(path.join(source, dir.name), destination, { recursive: true });
     }
+    const flags = await fs.readFile(path.join(source, 'values', 'widget_flags.xml'), 'utf8');
+    if (isLegacyRetired(flags)) {
+      const xml = path.join(main, 'res', 'xml');
+      for (const [, resource] of widgetProviders) {
+        const file = path.join(xml, `widget_info_${resource}.xml`);
+        await fs.writeFile(file, hideFromPicker(await fs.readFile(file, 'utf8')));
+      }
+    }
     return mod;
   }]);
 };
+
+// W3.9: one flag in widgets/values/widget_flags.xml drives both the Replaced card (Kotlin)
+// and hiding the old widgets from the picker on API 31+.
+function isLegacyRetired(flagsXml) {
+  return /<bool name="widget_legacy_retired">\s*true\s*<\/bool>/.test(flagsXml);
+}
+
+function hideFromPicker(infoXml) {
+  if (infoXml.includes('hide_from_picker')) return infoXml;
+  if (/android:widgetFeatures="/.test(infoXml)) {
+    return infoXml.replace(/android:widgetFeatures="([^"]*)"/, 'android:widgetFeatures="$1|hide_from_picker"');
+  }
+  return infoXml.replace(/\s*\/>\s*$/, '\n    android:widgetFeatures="hide_from_picker" />\n');
+}
+
+module.exports.isLegacyRetired = isLegacyRetired;
+module.exports.hideFromPicker = hideFromPicker;

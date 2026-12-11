@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- W3.9. Set true only in the release that ships the new widgets (Release B).
+         true: the 12 old widgets render the "Replaced" card, and the config plugin adds
+         hide_from_picker to their provider info (API 31+). Never disable the components:
+         that silently deletes placed widgets (plan F6). -->
+    <bool name="widget_legacy_retired">false</bool>
+</resources>

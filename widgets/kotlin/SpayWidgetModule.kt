@@ -25,8 +25,8 @@ class SpayWidgetModule(reactContext: ReactApplicationContext) : ReactContextBase
 
     @ReactMethod
     fun setPayload(dataString: String) {
-        val version = runCatching { JSONObject(dataString).optInt("v") }.getOrNull()
-        if (version != 2) {
+        val version = runCatching { JSONObject(dataString).optInt(WidgetKeys.V) }.getOrNull()
+        if (version != WidgetKeys.VERSION) {
             Log.w("SpayWidgetModule", "Unsupported widget payload version")
             clear()
             return
@@ -39,8 +39,8 @@ class SpayWidgetModule(reactContext: ReactApplicationContext) : ReactContextBase
         val prefs = reactApplicationContext.getSharedPreferences("spay_widget_prefs", Context.MODE_PRIVATE)
         val cached = JSONObject(prefs.getString("spay_widget_data", "{}") ?: "{}")
         val error = JSONObject(errorJson)
-        cached.put("error", error)
-        cached.put("isOffline", error.optString("code") == "offline")
+        cached.put(WidgetKeys.ERROR, error)
+        cached.put("isOffline", error.optString(WidgetKeys.CODE) == WidgetValues.OFFLINE)
         updateWidgetData(cached.toString())
     }
 

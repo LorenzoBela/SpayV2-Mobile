@@ -15,6 +15,7 @@ class ClientInboxWidgetProvider : AppWidgetProvider() {
     override fun onDisabled(context: Context) = WidgetTickWorker.reconcile(context)
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        if (LegacyWidgets.renderReplaced(context, appWidgetManager, appWidgetIds)) return
         updateWidget(context, appWidgetManager, appWidgetIds)
     }
 

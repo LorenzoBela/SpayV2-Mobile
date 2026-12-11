@@ -16,6 +16,7 @@ class AdminExposureWidgetProvider : AppWidgetProvider() {
     override fun onDisabled(context: Context) = WidgetTickWorker.reconcile(context)
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        if (LegacyWidgets.renderReplaced(context, appWidgetManager, appWidgetIds)) return
         val prefs: SharedPreferences = context.getSharedPreferences("spay_widget_prefs", Context.MODE_PRIVATE)
         val dataStr = prefs.getString("spay_widget_data", "") ?: ""
 

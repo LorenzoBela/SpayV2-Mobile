@@ -14,4 +14,16 @@
     <color name="widget_status_overdue">#F87171</color>
     <color name="widget_divider">#26FFFFFF</color>
     <color name="widget_progress_track">#26FFFFFF</color>
+    <!-- Redesign tokens (plan 4.3). Checked by scripts/widget-contrast.mjs. -->
+    <color name="widget_v2_fill">#D10B0F19</color>
+    <color name="widget_v2_fill_clear">#800B0F19</color>
+    <color name="widget_v2_specular">#0DFFFFFF</color>
+    <color name="widget_v2_stroke_top">#33FFFFFF</color>
+    <color name="widget_v2_stroke_bottom">#0DFFFFFF</color>
+    <color name="widget_v2_text_primary">#F8FAFC</color>
+    <color name="widget_v2_text_secondary">#A8B3C4</color>
+    <color name="widget_v2_accent">#FF6A43</color>
+    <color name="widget_v2_positive">#34D399</color>
+    <color name="widget_v2_warning">#FBBF24</color>
+    <color name="widget_v2_critical">#F87171</color>
 </resources>

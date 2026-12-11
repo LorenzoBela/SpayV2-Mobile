@@ -118,7 +118,9 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
-    "test": "vitest run"
+    "test": "vitest run",
+    "widgets:keys": "node --experimental-strip-types --no-warnings scripts/gen-widget-keys.mjs",
+    "widgets:contrast": "node scripts/widget-contrast.mjs"
   },
   "private": true
 }

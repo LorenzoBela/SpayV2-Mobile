@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_replaced_title">This widget was replaced</string>
+    <string name="widget_replaced_body">Remove it, then add the new S-Pay widget from your widget list.</string>
+</resources>
